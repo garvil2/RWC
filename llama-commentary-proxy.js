@@ -131,7 +131,7 @@ function factsKey(title, artist, album) {
 
 function stripWrappedQuotes(s) {
   let out = String(s || "").trim();
-  out = out.replace(/^["'“”指標]+/, "").replace(/["'“”指標]+$/, "").trim();
+  out = out.replace(/^["'“”指标]+/, "").replace(/["'“”指标]+$/, "").trim();
   return out;
 }
 
@@ -241,8 +241,8 @@ function scoreFact(title, artist, album, fact) {
   if (t && f.includes(t)) score += 4;
   if (ar && f.includes(ar)) score += 3;
   if (al && f.includes(al)) score += 2;
-  if (/\b(canción|song|single|grabación|tema|pista|track)\b/.test(f)) score += 3;
-  if (/\b(álbum|album|disco)\b/.test(f)) score += 2;
+  if (/b(canción|song|single|grabación|tema|pista|track)\b/.test(f)) score += 3;
+  if (/b(álbum|album|disco)\b/.test(f)) score += 2;
   if (/fecha|lanzamiento|released|publicado|publicación/.test(f)) score += 2;
   if (/musicbrainz|wikidata|wikipedia/i.test(f)) score += 1;
 
@@ -431,7 +431,7 @@ async function fetchWikipediaMini({ title, artist, album }) {
 
   function isDisambiguation(sum) {
     const x = `${sum?.title || ""} ${sum?.extract || ""}`;
-    return /may refer to|puede referirse a|puede hacer referencia a|puede aludir a/i.test(x);
+    return /may refer to|puede referirse a|puede aludir a|puede hacer referencia a/i.test(x);
   }
 
   function isRelevantSong(sum) {
@@ -566,9 +566,21 @@ LIMIT 2`.trim();
 async function getFacts({ title, artist, album, fast = false }) {
   if (!ENABLE_RAG) return { facts: [], sources: [] };
 
-  const k = factsKey(title, artist, album);
+  const k = factsKey(
+    track && track.title || "",
+    track && track.artist || "",
+    track && track.album || ""
+  );
+
   const cached = lruGet(factsCache, k);
-  if (cached && Date.now() - cached.t < FACTS_TTL_MS) return cached;
+
+  if (cached && Date.now() - cached.t < FACTS_TTL_MS) {
+    return {
+      cached: true,
+      facts: cached.facts || [],
+      sources: cached.sources || []
+    };
+  }
 
   const tasks = [
     fetchMusicBrainzRich({ title, artist, album }).catch(() => ({ facts: [], sources: [] })),
@@ -608,7 +620,13 @@ async function getFacts({ title, artist, album, fast = false }) {
     started.splice(winner.i, 1);
 
     const merged = compactUniq(settled.flatMap(x => x.facts || []), 12);
-    const prioritized = prioritizeFacts(title, artist, album, merged, MAX_FACTS);
+    const prioritized = prioritizeFacts(
+      title,
+      artist,
+      album,
+      merged,
+      MAX_FACTS
+    );
 
     if (prioritized.length >= FAST_FACTS_GOAL) {
       const out = {
@@ -686,9 +704,9 @@ function loroScrubEnglishLeaks(v) {
 }
 
 function baseMetadataLine(track) {
-  const title = normalizeSpaces(track.title);
-  const artist = normalizeSpaces(track.artist);
-  const album = normalizeSpaces(track.album);
+  const title = normalizeSpaces(track && track.title || "");
+  const artist = normalizeSpaces(track && track.artist || "");
+  const album = normalizeSpaces(track && track.album || "");
 
   const chunks = [];
   if (title) chunks.push(`Título: ${title}.`);
@@ -732,9 +750,9 @@ function buildPrompt(track, facts, commentIndex = 1, totalComments = 3) {
 }
 
 function fallbackCommentary(track, index = 1, providedFacts = null) {
-  const title = normalizeSpaces(track.title);
-  const artist = normalizeSpaces(track.artist);
-  const album = normalizeSpaces(track.album);
+  const title = normalizeSpaces(track && track.title || "");
+  const artist = normalizeSpaces(track && track.artist || "");
+  const album = normalizeSpaces(track && track.album || "");
   const bestFacts = prioritizeFacts(title, artist, album, providedFacts || [], 3);
 
   if (bestFacts.length) {
@@ -763,733 +781,17 @@ function fallbackCommentary(track, index = 1, providedFacts = null) {
     `${parts.join(" ")}. No he encontrado por ahora suficientes datos verificables adicionales para ampliar el comentario sin especular, así que conviene ceñirse a estos metadatos básicos.`
   );
 }function sendSseHeaders(res) {
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
-    "Connection": "keep-alive",
-    "X-Accel-Buffering": "no",
+  res.writeHead(204, {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type"
   });
-}
-
-function sendSse(res, eventName, payload) {
-  res.write(`event: ${eventName}\n`);
-  res.write(`data: ${JSON.stringify(payload)}\n\n`);
-}
-
-function finalizeCommentary(text, track, index, facts = []) {
-  let s = cleanCommentary(text || "");
-  s = loroFixCommentaryArtifacts(s);
-  s = loroScrubEnglishLeaks(s);
-
-  if (looksBadCommentary(s)) {
-    s = fallbackCommentary(track, index, facts);
-  }
-
-  return cleanCommentary(s);
-}
-
-function cleanCommentaries(items, track, facts = []) {
-  const out = [];
-  const seen = new Set();
-
-  for (let i = 0; i < (items || []).length; i++) {
-    const cleaned = finalizeCommentary(items[i], track, i + 1, facts);
-    const k = normalizeLooseText(cleaned);
-    if (!cleaned || seen.has(k)) continue;
-    seen.add(k);
-    out.push(cleaned);
-  }
-
-  while (out.length < 3) {
-    out.push(fallbackCommentary(track, out.length + 1, facts));
-  }
-
-  return out.slice(0, 3);
-}
-
-async function generateCommentaryVariant(track, facts, index, opts) {
-  opts = opts || {};
-  const prompt = buildPrompt(track, facts, index, 3);
-
-  if (!opts.stream) {
-    const raw = await callOllama(prompt);
-    return finalizeCommentary(raw, track, index, facts);
-  }
-
-  const response = await abortablePost(OLLAMA_URL, {
-    timeoutMs: OLLAMA_TIMEOUT_MS,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: OLLAMA_MODEL,
-      system: SPANISH_SYSTEM_PROMPT,
-      prompt,
-      stream: true,
-      keep_alive: OLLAMA_KEEP_ALIVE,
-      options: OLLAMA_OPTIONS
-    })
-  });
-
-  if (!response.ok) {
-    let detail = "";
-    try { detail = await response.text(); } catch {}
-    throw new Error(`ollama stream http ${response.status}${detail ? " - " + detail.slice(0, 200) : ""}`);
-  }
-
-  if (!response.body || !response.body.getReader) {
-    throw new Error("ollama stream no disponible");
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let full = "";
-
-  function consumeLine(line) {
-    const cleanLine = String(line || "").trim();
-    if (!cleanLine) return;
-
-    let data = null;
-    try { data = JSON.parse(cleanLine); } catch (_e) { return; }
-
-    if (data && data.error) throw new Error(String(data.error));
-
-    if (data && typeof data.response === "string" && data.response) {
-      full += data.response;
-      if (typeof opts.onChunk === "function") opts.onChunk(data.response, full);
-    }
-  }
-
-  while (true) {
-    const part = await reader.read();
-    if (part.done) break;
-
-    buffer += decoder.decode(part.value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || "";
-
-    for (const line of lines) consumeLine(line);
-  }
-
-  buffer += decoder.decode();
-  if (buffer.trim()) consumeLine(buffer);
-
-  return finalizeCommentary(full, track, index, facts);
-}
-
-async function generateThreeCommentaries(track, facts, { streamFirst = false, onChunk = null } = {}) {
-  const items = [];
-
-  for (let i = 1; i <= 3; i++) {
-    try {
-      items[i - 1] = await generateCommentaryVariant(track, facts, i, {
-        stream: streamFirst && i === 1,
-        onChunk: streamFirst && i === 1 ? onChunk : null
-      });
-    } catch (e) {
-      console.error(`ollama comentario ${i} error:`, e && e.message ? e.message : e);
-      items[i - 1] = fallbackCommentary(track, i, facts);
-    }
-  }
-
-  return cleanCommentaries(items, track, facts);
-}
-
-/* -------------------- Orquestación de Generación -------------------- */
-
-async function generateForTrack(track) {
-  const { title, artist, album } = track;
-  const key = aiKeyBase(title, artist, album);
-
-  const cached = lruGet(aiCache, key);
-  if (cached) {
-    const commentaries = Array.isArray(cached.commentaries) && cached.commentaries.length
-      ? cached.commentaries.slice(0, 3)
-      : cleanCommentaries([cached.commentary || ""], track, cached.facts || []);
-
-    return {
-      ok: true,
-      pending: false,
-      commentary: commentaries[0] || cached.commentary || "",
-      commentaries,
-      cached: true,
-      track,
-      facts: cached.facts || [],
-      sources: cached.sources || [],
-      ollama_error: null,
-      timing: cached.timing || null
-    };
-  }
-
-  if (inflightRequests.has(key)) return inflightRequests.get(key);
-
-  const promise = (async () => {
-    const t0 = Date.now();
-    const ctx = await getFacts({ title, artist, album, fast: false });
-    const facts = ctx.facts || [];
-    const sources = ctx.sources || [];
-
-    const commentaries = await generateThreeCommentaries(track, facts, { streamFirst: false });
-    const commentary = commentaries[0] || fallbackCommentary(track, 1, facts);
-
-    const resObj = {
-      ok: true,
-      pending: false,
-      commentary,
-      commentaries,
-      cached: false,
-      track,
-      facts,
-      sources,
-      ollama_error: null,
-      timing: {
-        facts_ms: null,
-        first_chunk_ms: null,
-        total_ms: Date.now() - t0
-      }
-    };
-
-    lruSet(aiCache, key, resObj, AI_CACHE_MAX);
-    return resObj;
-  })();
-
-  inflightRequests.set(key, promise);
-  try {
-    return await promise;
-  } finally {
-    inflightRequests.delete(key);
-  }
-}
-
-async function streamForTrack(track, res) {
-  const { title, artist, album } = track;
-  const key = aiKeyBase(title, artist, album);
-
-  sendSseHeaders(res);
-
-  const cached = lruGet(aiCache, key);
-  if (cached) {
-    const commentaries = Array.isArray(cached.commentaries) && cached.commentaries.length
-      ? cached.commentaries.slice(0, 3)
-      : cleanCommentaries([cached.commentary || ""], track, cached.facts || []);
-    const commentary = commentaries[0] || cached.commentary || "";
-
-    sendSse(res, "start", { ok: true, cached: true, track, pending: false });
-    sendSse(res, "chunk", { text: commentary, full: commentary });
-    sendSse(res, "done", {
-      ok: true,
-      pending: false,
-      commentary,
-      commentaries,
-      cached: true,
-      track,
-      facts: cached.facts || [],
-      sources: cached.sources || [],
-      ollama_error: null,
-      timing: cached.timing || null
-    });
-    return res.end();
-  }
-
-  let facts = [];
-  let sources = [];
-  let commentaries = [];
-  let ollamaError = null;
-  let firstChunkAt = null;
-  const t0 = Date.now();
-  let tFacts = null;
-
-  try {
-    sendSse(res, "start", { ok: true, cached: false, pending: true, message: PENDING_MSG, track });
-
-    const ctx = await getFacts({ title, artist, album, fast: true });
-    facts = ctx.facts || [];
-    sources = ctx.sources || [];
-    tFacts = Date.now();
-
-    sendSse(res, "facts", {
-      ok: true,
-      facts_count: facts.length,
-      sources_count: sources.length,
-      track,
-      ttfacts_ms: tFacts - t0
-    });
-
-    commentaries = await generateThreeCommentaries(track, facts, {
-      streamFirst: true,
-      onChunk: (chunk, full) => {
-        if (firstChunkAt === null) firstChunkAt = Date.now();
-        sendSse(res, "chunk", { text: chunk, full });
-      }
-    });
-  } catch (e) {
-    ollamaError = e && e.message ? String(e.message) : "unknown ollama error";
-    console.error("ollama stream error:", ollamaError);
-    commentaries = cleanCommentaries([], track, facts);
-  }
-
-  const commentary = commentaries[0] || fallbackCommentary(track, 1, facts);
-
-  const resObj = {
-    ok: true,
-    pending: false,
-    commentary,
-    commentaries,
-    cached: false,
-    track,
-    facts,
-    sources,
-    ollama_error: ollamaError,
-    timing: {
-      facts_ms: tFacts ? (tFacts - t0) : null,
-      first_chunk_ms: firstChunkAt ? (firstChunkAt - t0) : null,
-      total_ms: Date.now() - t0
-    }
-  };
-
-  lruSet(aiCache, key, resObj, AI_CACHE_MAX);
-
-  sendSse(res, "done", resObj);
   return res.end();
-}  
-/* -------------------- Comentarios bajo demanda, uno a uno -------------------- */
-
-function clampCommentIndex(value) {
-  const n = parseInt(String(value || "1"), 10);
-  if (!Number.isFinite(n)) return 1;
-  return Math.max(1, Math.min(3, n));
 }
 
-function oneCommentCacheKey(track, index) {
-  return "one|" + clampCommentIndex(index) + "|" + aiKeyBase(
-    track && track.title || "",
-    track && track.artist || "",
-    track && track.album || ""
-  );
-}
-
-/* -------------------- LOROPI FAST FIRST CHUNK -------------------- */
-
-const LORO_FAST_SYSTEM_PROMPT = [
-  "Eres un comentarista musical factual para una interfaz Hi-Fi.",
-  "Escribe en español de España.",
-  "No inventes datos.",
-  "Usa solo título, artista, álbum y hechos cacheados si existen.",
-  "Devuelve un único párrafo limpio, sin encabezados."
-].join(" ");
-
-const LORO_FAST_OPTIONS = Object.assign({}, OLLAMA_OPTIONS, {
-  num_ctx: intEnv("OLLAMA_FAST_NUM_CTX", 768, 64),
-  num_predict: intEnv("OLLAMA_FAST_NUM_PREDICT", 150, 1),
-  num_batch: intEnv("OLLAMA_FAST_NUM_BATCH", 128, 1),
-  repeat_last_n: intEnv("OLLAMA_FAST_REPEAT_LAST_N", 96, 0)
-});
-
-function sleepMs(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function getCachedFactsForTrack(track) {
-  if (!ENABLE_RAG) return { cached: false, facts: [], sources: [] };
-
-  const k = factsKey(
-    track && track.title || "",
-    track && track.artist || "",
-    track && track.album || ""
-  );
-
-  const cached = lruGet(factsCache, k);
-
-  if (cached && Date.now() - cached.t < FACTS_TTL_MS) {
-    return {
-      cached: true,
-      facts: cached.facts || [],
-      sources: cached.sources || []
-    };
-  }
-
-  return { cached: false, facts: [], sources: [] };
-}
-
-function warmFactsInBackground(track) {
-  if (!ENABLE_RAG || !track) return;
-
-  getFacts({
-    title: track.title,
-    artist: track.artist,
-    album: track.album,
-    fast: true
-  }).catch(e => {
-    console.error("facts warmup error:", e && e.message ? e.message : e);
-  });
-}
-
-function buildInstantPrompt(track, facts, index) {
-  const title = normalizeSpaces(track && track.title || "");
-  const artist = normalizeSpaces(track && track.artist || "");
-  const album = normalizeSpaces(track && track.album || "");
-
-  const factList = Array.isArray(facts) && facts.length
-    ? facts.slice(0, 2).map(f => "- " + f).join("\n")
-    : "- No hay hechos adicionales cacheados todavía.";
-
-  const focus = [
-    "Identifica la pista, artista y álbum con naturalidad.",
-    "Aporta contexto factual breve sin repetir literalmente el primer comentario.",
-    "Usa otro ángulo verificable o reconoce la limitación de datos."
-  ][((Number(index) || 1) - 1) % 3];
-
-  return [
-    "Escribe SOLO el comentario " + index + " de 3.",
-    "Prioridad: empezar rápido y ser factual.",
-    "No inventes productores, fechas, sesiones, premios ni anécdotas.",
-    "Un único párrafo breve de 2 a 4 frases.",
-    "No numeres, no uses encabezados, no menciones que eres una IA.",
-    "Enfoque: " + focus,
-    "",
-    "DATOS:",
-    "Título: " + (title || "Desconocido"),
-    "Artista: " + (artist || "Desconocido"),
-    "Álbum: " + (album || "Desconocido"),
-    "",
-    "HECHOS CACHEADOS:",
-    factList,
-    "",
-    "Devuelve solo el comentario final en español."
-  ].join("\n");
-}
-
-async function callOllamaFast(prompt) {
-  const response = await abortablePost(OLLAMA_URL, {
-    timeoutMs: OLLAMA_TIMEOUT_MS,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: OLLAMA_MODEL,
-      system: LORO_FAST_SYSTEM_PROMPT,
-      prompt,
-      stream: false,
-      keep_alive: OLLAMA_KEEP_ALIVE,
-      options: LORO_FAST_OPTIONS
-    })
-  });
-
-  if (!response.ok) {
-    let detail = "";
-    try { detail = await response.text(); } catch {}
-    throw new Error(`ollama fast http ${response.status}${detail ? " - " + detail.slice(0, 200) : ""}`);
-  }
-
-  const data = await response.json();
-  const text = (data && typeof data.response === "string" && data.response.trim()) || "";
-  return cleanCommentary(text);
-}
-
-async function callOllamaStreamingFast(prompt, onChunk) {
-  const response = await abortablePost(OLLAMA_URL, {
-    timeoutMs: OLLAMA_TIMEOUT_MS,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: OLLAMA_MODEL,
-      system: LORO_FAST_SYSTEM_PROMPT,
-      prompt,
-      stream: true,
-      keep_alive: OLLAMA_KEEP_ALIVE,
-      options: LORO_FAST_OPTIONS
-    })
-  });
-
-  if (!response.ok) {
-    let detail = "";
-    try { detail = await response.text(); } catch {}
-    throw new Error(`ollama fast stream http ${response.status}${detail ? " - " + detail.slice(0, 200) : ""}`);
-  }
-
-  if (!response.body || !response.body.getReader) {
-    throw new Error("ollama fast stream no disponible");
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let fullText = "";
-
-  function consumeLine(line) {
-    const cleanLine = String(line || "").trim();
-    if (!cleanLine) return;
-
-    let data = null;
-    try { data = JSON.parse(cleanLine); } catch (_e) { return; }
-
-    if (data && data.error) throw new Error(String(data.error));
-
-    if (data && typeof data.response === "string" && data.response) {
-      fullText += data.response;
-      if (typeof onChunk === "function") onChunk(data.response, fullText);
-    }
-  }
-
-  while (true) {
-    const part = await reader.read();
-    if (part.done) break;
-
-    buffer += decoder.decode(part.value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || "";
-
-    for (const line of lines) consumeLine(line);
-  }
-
-  buffer += decoder.decode();
-  if (buffer.trim()) consumeLine(buffer);
-
-  return cleanCommentary(fullText);
-}
-
-async function generateInstantCommentaryVariant(track, facts, index, opts) {
-  opts = opts || {};
-  const prompt = buildInstantPrompt(track, facts, index);
-
-  const raw = opts.stream
-    ? await callOllamaStreamingFast(prompt, opts.onChunk || null)
-    : await callOllamaFast(prompt);
-
-  return finalizeCommentary(raw, track, index, facts);
-}
-
-async function streamCachedCommentaryText(res, text, index) {
-  const parts = String(text || "").match(/\S+\s*/g) || [String(text || "")];
-  let full = "";
-
-  for (const part of parts) {
-    if (res.writableEnded) break;
-
-    full += part;
-
-    sendSse(res, "chunk", {
-      text: part,
-      full,
-      comment_index: index,
-      total_comments: 3,
-      cached_stream: true
-    });
-
-    await sleepMs(18);
-  }
-
-  return full;
-}
-
-/* -------------------- FIN LOROPI FAST FIRST CHUNK -------------------- */
-
-async function generateOneCommentaryForTrack(track, index) {
-  index = clampCommentIndex(index);
-
-  const key = oneCommentCacheKey(track, index);
-  const cached = lruGet(aiCache, key);
-
-  if (cached) {
-    return {
-      ok: true,
-      pending: false,
-      commentary: cached.commentary || "",
-      commentaries: [cached.commentary || ""],
-      comment_index: index,
-      total_comments: 3,
-      cached: true,
-      track,
-      facts: cached.facts || [],
-      sources: cached.sources || [],
-      ollama_error: null,
-      timing: cached.timing || null
-    };
-  }
-
-  const t0 = Date.now();
-
-  const cachedFacts = getCachedFactsForTrack(track);
-  warmFactsInBackground(track);
-
-  const facts = cachedFacts.facts || [];
-  const sources = cachedFacts.sources || [];
-
-  let commentary = "";
-  let ollamaError = null;
-
-  try {
-    commentary = await generateInstantCommentaryVariant(track, facts, index, {
-      stream: false,
-      onChunk: null
-    });
-  } catch (e) {
-    ollamaError = e && e.message ? String(e.message) : "unknown ollama fast error";
-    commentary = fallbackCommentary(track, index, facts);
-  }
-
-  commentary = finalizeCommentary(commentary, track, index, facts);
-
-  const result = {
-    ok: true,
-    pending: false,
-    commentary,
-    commentaries: [commentary],
-    comment_index: index,
-    total_comments: 3,
-    cached: false,
-    fast_mode: true,
-    facts_cached: cachedFacts.cached,
-    track,
-    facts,
-    sources,
-    ollama_error: ollamaError,
-    timing: {
-      facts_ms: 0,
-      first_chunk_ms: null,
-      total_ms: Date.now() - t0
-    }
-  };
-
-  lruSet(aiCache, key, result, AI_CACHE_MAX);
-  return result;
-}async function streamOneCommentaryForTrack(track, index, res) {
-  index = clampCommentIndex(index);
-
-  sendSseHeaders(res);
-
-  const key = oneCommentCacheKey(track, index);
-  const cached = lruGet(aiCache, key);
-
-  const t0 = Date.now();
-  let firstChunkAt = null;
-
-  if (cached && cached.commentary) {
-    sendSse(res, "start", {
-      ok: true,
-      cached: true,
-      pending: false,
-      fast_mode: true,
-      track,
-      comment_index: index,
-      total_comments: 3
-    });
-
-    firstChunkAt = Date.now();
-    await streamCachedCommentaryText(res, cached.commentary, index);
-
-    sendSse(res, "done", {
-      ok: true,
-      pending: false,
-      commentary: cached.commentary,
-      commentaries: [cached.commentary],
-      comment_index: index,
-      total_comments: 3,
-      cached: true,
-      fast_mode: true,
-      track,
-      facts: cached.facts || [],
-      sources: cached.sources || [],
-      ollama_error: null,
-      timing: {
-        facts_ms: 0,
-        first_chunk_ms: firstChunkAt - t0,
-        total_ms: Date.now() - t0
-      }
-    });
-
-    return res.end();
-  }
-
-  let facts = [];
-  let sources = [];
-  let commentary = "";
-  let ollamaError = null;
-
-  try {
-    sendSse(res, "start", {
-      ok: true,
-      cached: false,
-      pending: true,
-      fast_mode: true,
-      message: "Redactando comentario con metadatos básicos...",
-      track,
-      comment_index: index,
-      total_comments: 3
-    });
-
-    const cachedFacts = getCachedFactsForTrack(track);
-    facts = cachedFacts.facts || [];
-    sources = cachedFacts.sources || [];
-
-    sendSse(res, "facts", {
-      ok: true,
-      fast_mode: true,
-      facts_cached: cachedFacts.cached,
-      facts_count: facts.length,
-      sources_count: sources.length,
-      track,
-      comment_index: index,
-      total_comments: 3,
-      ttfacts_ms: 0
-    });
-
-    warmFactsInBackground(track);
-
-    commentary = await generateInstantCommentaryVariant(track, facts, index, {
-      stream: true,
-      onChunk: function (chunk, full) {
-        if (firstChunkAt === null) firstChunkAt = Date.now();
-
-        sendSse(res, "chunk", {
-          text: chunk,
-          full: full,
-          comment_index: index,
-          total_comments: 3
-        });
-      }
-    });
-
-    commentary = finalizeCommentary(commentary, track, index, facts);
-  } catch (e) {
-    ollamaError = e && e.message ? String(e.message) : "unknown ollama fast stream error";
-    console.error("ollama fast one-comment stream error:", ollamaError);
-
-    commentary = fallbackCommentary(track, index, facts);
-
-    if (firstChunkAt === null) firstChunkAt = Date.now();
-
-    sendSse(res, "chunk", {
-      text: commentary,
-      full: commentary,
-      comment_index: index,
-      total_comments: 3
-    });
-  }
-
-  const result = {
-    ok: true,
-    pending: false,
-    commentary,
-    commentaries: [commentary],
-    comment_index: index,
-    total_comments: 3,
-    cached: false,
-    fast_mode: true,
-    track,
-    facts,
-    sources,
-    ollama_error: ollamaError,
-    timing: {
-      facts_ms: 0,
-      first_chunk_ms: firstChunkAt ? (firstChunkAt - t0) : null,
-      total_ms: Date.now() - t0
-    }
-  };
-
-  lruSet(aiCache, key, result, AI_CACHE_MAX);
-
-  sendSse(res, "done", result);
-  return res.end();
+function sendSse(res, event, data) {
+  const json = JSON.stringify(data);
+  res.write(`data: ${json}\n\n`);
 }
 
 /* -------------------- Servidor HTTP principal -------------------- */
