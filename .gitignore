@@ -1,8 +1,8 @@
-# Dependency directory
-node_modules
-
-# Roon Core configuration file
-config.json
-
-# Local server configuration file
-config/local.json
+node_modules/
+.env
+.env.*
+*.log
+.DS_Store
+dist/
+build/
+coverage/
