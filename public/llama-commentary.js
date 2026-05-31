@@ -1057,7 +1057,7 @@ try {
     loropiSetImportant(tickerBarEl, "backdrop-filter", "blur(18px) saturate(1.18)");
     loropiSetImportant(tickerBarEl, "-webkit-backdrop-filter", "blur(18px) saturate(1.18)");
     loropiSetImportant(tickerBarEl, "overflow", "hidden");
-    loropiSetImportant(tickerBarEl, "pointer-events", "none");
+    loropiSetImportant(tickerBarEl, "pointer-events", "auto");
     loropiSetImportant(tickerBarEl, "transform", "none");
 
     if (tickerLabelEl) {
@@ -1204,7 +1204,7 @@ try {
       loropiHardSetImportant(tickerBarEl, "display", "flex");
       loropiHardSetImportant(tickerBarEl, "visibility", "visible");
       loropiHardSetImportant(tickerBarEl, "opacity", "1");
-      loropiHardSetImportant(tickerBarEl, "pointer-events", "none");
+      loropiHardSetImportant(tickerBarEl, "pointer-events", "auto");
       loropiHardSetImportant(tickerBarEl, "position", "fixed");
       loropiHardSetImportant(tickerBarEl, "top", "auto");
       loropiHardSetImportant(tickerBarEl, "z-index", "60");
@@ -2710,7 +2710,7 @@ try {
         backdrop-filter: blur(16px) saturate(1.16) !important;
         -webkit-backdrop-filter: blur(16px) saturate(1.16) !important;
         overflow: hidden !important;
-        pointer-events: none !important;
+        pointer-events: auto !important;
         transform: none !important;
       }
 
