@@ -1,0 +1,1563 @@
+// llama-commentary.js – Panel de comentarios IA para Roon Web Controller
+// Versión limpia: comentarios bajo demanda 1/3 -> 2/3 -> 3/3 y bucle posterior.
+(function () {
+  "use strict";
+
+  try {
+    if (window.__llamaCommentaryDestroy && typeof window.__llamaCommentaryDestroy === "function") {
+      window.__llamaCommentaryDestroy();
+    }
+  } catch (_e) {}
+
+  const ROOT_ATTR = "data-llama-commentary-root";
+  const UI_ATTR = "data-llama-commentary-ui";
+  const PANEL_ID = "llama-commentary-panel";
+
+  const PANEL_Z = "19";
+  const MENU_Z = "1300";
+  const READ_MS = 30000;
+
+  // Tiempo de lectura contado desde que el comentario empieza a aparecer,
+  // no desde que termina de escribirse.
+  const COMMENT_VISIBLE_FROM_FIRST_CHUNK_MS = 22000;
+  const COMMENT_MIN_AFTER_FINISH_MS = 6000;
+  const COMMENT_MAX_AFTER_FINISH_MS = 18000;
+  const EMPTY_GRACE_POLLS = 4;
+
+  const PENDING_TEXT = "Analizando la pista…";
+  const FAST_FIRST_CHUNK_UI = "FAST_FIRST_CHUNK_UI_20260522";
+  const COMMENT_BOX_ONLY_TRANSITION = "COMMENT_BOX_ONLY_TRANSITION_20260522";
+  const READ_TIME_FROM_FIRST_CHUNK = "READ_TIME_FROM_FIRST_CHUNK_20260522";
+  const MARGIN_AND_COMMENT_TRANSITION = "MARGIN_AND_COMMENT_TRANSITION_20260522";
+  const STREAM_TRANSITION_ON_FIRST_CHUNK = "STREAM_TRANSITION_ON_FIRST_CHUNK_20260522";
+  const STREAM_TRANSITION_REAL_ON_START = "STREAM_TRANSITION_REAL_ON_START_20260522";
+  const STREAM_TRANSITION_COMMENTS = "STREAM_TRANSITION_COMMENTS_20260522";
+  const FIT_COVER_REAL_RECT = "FIT_COVER_REAL_RECT_20260522";
+  const FIX_CAMBIO_PISTA_REAL = "FIX_CAMBIO_PISTA_REAL_20260522";
+  const LOROPI_SEQ_MARKER = "LOROPI_SEQ_MARKER_20260522_FINAL";
+
+  let destroyFns = [];
+  let socket = null;
+  let pollTimer = null;
+  let posTimer = null;
+  let positionRaf = 0;
+
+  let panel = null;
+  let shellEl = null;
+  let topEl = null;
+  let bottomEl = null;
+  let titleEl = null;
+  let zoneEl = null;
+  let statusEl = null;
+  let metaEl = null;
+  let bodyEl = null;
+  let badgeEl = null;
+  let refreshBtn = null;
+  let copyBtn = null;
+  let collapseBtn = null;
+
+  let currentTrack = null;
+  let currentKey = "";
+  let loading = false;
+  let pendingTrack = null;
+  let activeController = null;
+  let requestSeq = 0;
+  let emptyPolls = 0;
+  let lockedZoneId = "";
+  let pendingDifferentKey = "";
+  let pendingDifferentCount = 0;
+  const NEW_TRACK_CONFIRM_POLLS = 2;
+
+  let generatedComments = [];
+  let loopTimer = null;
+  let loopIndex = 0;
+  let lastCommentary = "";
+
+  let collapsed = false;
+  try {
+    collapsed = localStorage.getItem("llamaCommentaryCollapsed") === "1";
+  } catch (_e) {}
+
+  function clean(v) {
+    return String(v || "").replace(/\s+/g, " ").trim();
+  }
+
+  function norm(v) {
+    return clean(v).toLowerCase();
+  }
+
+  function escapeHtml(v) {
+    return String(v || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function isMobile() {
+    return window.innerWidth <= 900 || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+  }
+
+  function trackKey(track) {
+    if (!track) return "";
+    return [norm(track.title), norm(track.artist), norm(track.album)].join("|");
+  }
+
+  function sameTrack(a, b) {
+    if (!a || !b) return false;
+
+    const at = norm(a.title);
+    const bt = norm(b.title);
+    if (!at || !bt || at !== bt) return false;
+
+    const aa = norm(a.artist);
+    const ba = norm(b.artist);
+    const al = norm(a.album);
+    const bl = norm(b.album);
+
+    if (aa && ba && aa === ba) return true;
+    if (al && bl && al === bl) return true;
+
+    // Tolerancia ante estados parciales de Roon.
+    return (!aa || !ba) && (!al || !bl);
+  }
+
+  function mergeTrack(oldTrack, newTrack) {
+    if (!oldTrack) return newTrack || null;
+    if (!newTrack) return oldTrack;
+
+    return {
+      zoneId: newTrack.zoneId || oldTrack.zoneId || "",
+      zoneName: clean(newTrack.zoneName || "") || clean(oldTrack.zoneName || ""),
+      title: clean(newTrack.title || "") || clean(oldTrack.title || ""),
+      artist: clean(newTrack.artist || "") || clean(oldTrack.artist || ""),
+      album: clean(newTrack.album || "") || clean(oldTrack.album || "")
+    };
+  }
+
+  function on(target, event, handler, options) {
+    if (!target || !target.addEventListener) return;
+    target.addEventListener(event, handler, options);
+    destroyFns.push(function () {
+      try { target.removeEventListener(event, handler, options); } catch (_e) {}
+    });
+  }
+
+  function clearLoop() {
+    if (loopTimer) clearTimeout(loopTimer);
+    loopTimer = null;
+    loopIndex = 0;
+  }
+
+  function clearActiveRequest() {
+    if (activeController) {
+      try { activeController.abort(); } catch (_e) {}
+    }
+    activeController = null;
+  }
+
+  function commentaryCopyText(items) {
+    if (!items || !items.length) return "";
+    if (items.length === 1) return items[0] || "";
+    return items.map(function (txt, idx) {
+      return "Comentario " + (idx + 1) + ": " + (txt || "");
+    }).join("\n\n");
+  }
+
+  function setStatus(text) {
+    ensurePanel();
+    if (statusEl) statusEl.textContent = text || "";
+  }
+
+  function setText(text) {
+    ensurePanel();
+    if (!bodyEl) return;
+
+    cancelCommentBoxTransition();
+
+    bodyEl.style.transition = "opacity .12s ease, transform .12s ease, filter .12s ease";
+    bodyEl.style.opacity = "1";
+    bodyEl.style.transform = "translateY(0) scale(1)";
+    bodyEl.style.filter = "blur(0)";
+    bodyEl.textContent = text || "";
+  }
+
+  function swapText(text) {
+    ensurePanel();
+    if (!bodyEl) return;
+
+    bodyEl.style.opacity = "0";
+    bodyEl.style.transform = "translateY(6px)";
+    bodyEl.style.filter = "blur(2px)";
+
+    setTimeout(function () {
+      if (!bodyEl) return;
+      bodyEl.textContent = text || "";
+      bodyEl.style.opacity = "1";
+      bodyEl.style.transform = "translateY(0)";
+      bodyEl.style.filter = "blur(0)";
+    }, 80);
+  }
+
+  function setBadge(cached) {
+    ensurePanel();
+    if (!badgeEl) return;
+
+    if (!cached) {
+      badgeEl.style.display = "none";
+      badgeEl.innerHTML = "";
+      return;
+    }
+
+    badgeEl.style.display = "block";
+    badgeEl.innerHTML =
+      '<span style="display:inline-block;font-size:11px;padding:5px 9px;border-radius:999px;background:rgba(96,165,250,.16);color:#dbeafe;border:1px solid rgba(96,165,250,.18);">desde caché</span>';
+  }
+
+  function setMeta(track) {
+    ensurePanel();
+
+    if (!track) {
+      if (zoneEl) zoneEl.textContent = "Zona: automática";
+      if (metaEl) metaEl.innerHTML = "";
+      return;
+    }
+
+    if (zoneEl) {
+      zoneEl.textContent = track.zoneName ? ("Zona: " + track.zoneName) : "Zona: automática";
+    }
+
+    if (metaEl) {
+      metaEl.innerHTML =
+        '<div style="font-weight:700;font-size:14px;margin-bottom:4px;">' + escapeHtml(track.title || "Sin pista") + '</div>' +
+        '<div style="opacity:.94;">' + escapeHtml(track.artist || "Sin artista") + '</div>' +
+        '<div style="opacity:.74;margin-top:2px;">' + escapeHtml(track.album || "Sin álbum") + '</div>';
+    }
+  }
+
+  function updateButtons() {
+    if (refreshBtn) {
+      refreshBtn.disabled = !currentTrack || loading;
+      refreshBtn.style.opacity = refreshBtn.disabled ? "0.45" : "1";
+    }
+
+    if (copyBtn) {
+      copyBtn.disabled = !lastCommentary;
+      copyBtn.style.opacity = copyBtn.disabled ? "0.45" : "1";
+    }
+  }
+
+  function createButton(label, title) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.title = title;
+    btn.setAttribute(UI_ATTR, "1");
+    btn.style.width = "34px";
+    btn.style.height = "34px";
+    btn.style.minWidth = "34px";
+    btn.style.border = "1px solid rgba(255,255,255,0.12)";
+    btn.style.borderRadius = "12px";
+    btn.style.background = "rgba(255,255,255,0.10)";
+    btn.style.color = "#fff";
+    btn.style.cursor = "pointer";
+    btn.style.display = "inline-flex";
+    btn.style.alignItems = "center";
+    btn.style.justifyContent = "center";
+    btn.style.fontSize = "15px";
+    btn.style.lineHeight = "1";
+    btn.style.padding = "0";
+    btn.style.pointerEvents = "auto";
+    btn.style.touchAction = "manipulation";
+    btn.style.userSelect = "none";
+    return btn;
+  }
+
+  function bindPress(btn, fn) {
+    if (!btn) return;
+
+    on(btn, "click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      fn();
+    }, { passive: false });
+
+    on(btn, "keydown", function (ev) {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        fn();
+      }
+    });
+  }
+
+  function removeOldPanel() {
+    document.querySelectorAll("#" + PANEL_ID).forEach(function (el) {
+      try { el.remove(); } catch (_e) {}
+    });
+
+    document.querySelectorAll("[" + ROOT_ATTR + "='1']").forEach(function (el) {
+      try { el.remove(); } catch (_e) {}
+    });
+
+    panel = null;
+    shellEl = null;
+    topEl = null;
+    bottomEl = null;
+    titleEl = null;
+    zoneEl = null;
+    statusEl = null;
+    metaEl = null;
+    bodyEl = null;
+    badgeEl = null;
+    refreshBtn = null;
+    copyBtn = null;
+    collapseBtn = null;
+  }
+
+  function ensurePanel() {
+    if (panel && document.body.contains(panel)) return panel;
+
+    panel = document.createElement("div");
+    panel.id = PANEL_ID;
+    panel.setAttribute(ROOT_ATTR, "1");
+    panel.setAttribute(UI_ATTR, "1");
+    panel.style.position = "fixed";
+    panel.style.zIndex = PANEL_Z;
+    panel.style.color = "#f8fafc";
+    panel.style.fontFamily = "Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+    panel.style.pointerEvents = "auto";
+    panel.style.background = "transparent";
+    panel.style.border = "none";
+    panel.style.boxShadow = "none";
+    panel.style.overflow = "hidden";
+    panel.style.opacity = "0";
+    panel.style.transform = "translateY(10px) scale(.98)";
+    panel.style.transition = "left .24s ease, top .24s ease, width .24s ease, height .24s ease, opacity .22s ease, transform .22s ease";
+
+    shellEl = document.createElement("div");
+    shellEl.setAttribute(UI_ATTR, "1");
+    shellEl.style.position = "relative";
+    shellEl.style.width = "100%";
+    shellEl.style.height = "100%";
+    shellEl.style.overflow = "hidden";
+    shellEl.style.borderRadius = "inherit";
+
+    topEl = document.createElement("div");
+    topEl.setAttribute(UI_ATTR, "1");
+    topEl.style.position = "absolute";
+    topEl.style.left = "0";
+    topEl.style.top = "0";
+    topEl.style.right = "0";
+    topEl.style.padding = "12px 12px 0";
+    topEl.style.background = "linear-gradient(180deg, rgba(0,0,0,.72), rgba(0,0,0,.38), rgba(0,0,0,0))";
+
+    const header = document.createElement("div");
+    header.style.display = "flex";
+    header.style.alignItems = "center";
+    header.style.justifyContent = "space-between";
+    header.style.gap = "8px";
+
+    const left = document.createElement("div");
+    left.style.minWidth = "0";
+    left.style.flex = "1";
+
+    titleEl = document.createElement("div");
+    titleEl.textContent = "Comentario IA";
+    titleEl.style.fontSize = "11px";
+    titleEl.style.textTransform = "uppercase";
+    titleEl.style.letterSpacing = ".10em";
+    titleEl.style.opacity = ".88";
+    titleEl.style.fontWeight = "800";
+    titleEl.style.marginBottom = "4px";
+    titleEl.style.textShadow = "0 1px 2px rgba(0,0,0,.5)";
+
+    zoneEl = document.createElement("div");
+    zoneEl.textContent = "Zona: automática";
+    zoneEl.style.fontSize = "13px";
+    zoneEl.style.opacity = ".92";
+    zoneEl.style.whiteSpace = "nowrap";
+    zoneEl.style.overflow = "hidden";
+    zoneEl.style.textOverflow = "ellipsis";
+    zoneEl.style.textShadow = "0 1px 2px rgba(0,0,0,.5)";
+
+    left.appendChild(titleEl);
+    left.appendChild(zoneEl);
+
+    const right = document.createElement("div");
+    right.style.display = "flex";
+    right.style.alignItems = "center";
+    right.style.gap = "6px";
+    right.style.flex = "0 0 auto";
+
+    statusEl = document.createElement("div");
+    statusEl.textContent = "Inicializando";
+    statusEl.style.fontSize = "11px";
+    statusEl.style.opacity = ".82";
+    statusEl.style.padding = "8px 2px 0 0";
+    statusEl.style.whiteSpace = "nowrap";
+    statusEl.style.textShadow = "0 1px 2px rgba(0,0,0,.5)";
+
+    refreshBtn = createButton("↻", "Refrescar comentario");
+    copyBtn = createButton("⧉", "Copiar comentarios");
+    collapseBtn = createButton(collapsed ? "+" : "−", "Mostrar/ocultar contenido");
+
+    right.appendChild(statusEl);
+    right.appendChild(refreshBtn);
+    right.appendChild(copyBtn);
+    right.appendChild(collapseBtn);
+
+    header.appendChild(left);
+    header.appendChild(right);
+    topEl.appendChild(header);
+
+    bottomEl = document.createElement("div");
+    bottomEl.setAttribute(UI_ATTR, "1");
+    bottomEl.style.position = "absolute";
+    bottomEl.style.left = "0";
+    bottomEl.style.right = "0";
+    bottomEl.style.bottom = "0";
+    bottomEl.style.top = "28%";
+    bottomEl.style.padding = "58px 12px 12px";
+    bottomEl.style.display = collapsed ? "none" : "flex";
+    bottomEl.style.flexDirection = "column";
+    bottomEl.style.justifyContent = "flex-end";
+    bottomEl.style.background = "linear-gradient(180deg, rgba(0,0,0,0), rgba(0,0,0,.28), rgba(0,0,0,.84))";
+
+    metaEl = document.createElement("div");
+    metaEl.style.fontSize = "14px";
+    metaEl.style.lineHeight = "1.45";
+    metaEl.style.marginBottom = "8px";
+    metaEl.style.padding = "10px 12px";
+    metaEl.style.borderRadius = "12px";
+    metaEl.style.background = "rgba(10,14,20,.50)";
+    metaEl.style.border = "1px solid rgba(255,255,255,.08)";
+    metaEl.style.backdropFilter = "blur(8px)";
+    metaEl.style.webkitBackdropFilter = "blur(8px)";
+    metaEl.style.boxShadow = "0 8px 18px rgba(0,0,0,.14)";
+
+    badgeEl = document.createElement("div");
+    badgeEl.style.display = "none";
+    badgeEl.style.marginBottom = "8px";
+
+    bodyEl = document.createElement("div");
+    bodyEl.textContent = "Esperando información de reproducción...";
+    bodyEl.style.fontSize = "15px";
+    bodyEl.style.lineHeight = "1.66";
+    bodyEl.style.color = "rgba(248,250,252,.98)";
+    bodyEl.style.textShadow = "0 1px 2px rgba(0,0,0,.45)";
+    bodyEl.style.padding = "10px 12px 0";
+    bodyEl.style.borderRadius = "12px";
+    bodyEl.style.background = "rgba(10,14,20,.42)";
+    bodyEl.style.backdropFilter = "blur(6px)";
+    bodyEl.style.webkitBackdropFilter = "blur(6px)";
+    bodyEl.style.maxHeight = "190px";
+    bodyEl.style.overflowY = "auto";
+    bodyEl.style.boxShadow = "0 10px 22px rgba(0,0,0,.18)";
+    bodyEl.style.transition = "opacity .16s ease, transform .16s ease, filter .16s ease";
+
+    bottomEl.appendChild(metaEl);
+    bottomEl.appendChild(badgeEl);
+    bottomEl.appendChild(bodyEl);
+
+    shellEl.appendChild(topEl);
+    shellEl.appendChild(bottomEl);
+    panel.appendChild(shellEl);
+    document.body.appendChild(panel);
+
+    bindPress(refreshBtn, function () {
+      if (!currentTrack || loading) return;
+      currentKey = "";
+      requestCommentary(currentTrack, true);
+    });
+
+    bindPress(copyBtn, function () {
+      copyLastCommentary();
+    });
+
+    bindPress(collapseBtn, function () {
+      collapsed = !collapsed;
+      try {
+        localStorage.setItem("llamaCommentaryCollapsed", collapsed ? "1" : "0");
+      } catch (_e) {}
+
+      if (collapseBtn) collapseBtn.textContent = collapsed ? "+" : "−";
+      if (bottomEl) bottomEl.style.display = collapsed ? "none" : "flex";
+      schedulePosition();
+    });
+
+    updateButtons();
+    schedulePosition();
+    return panel;
+  }
+
+  async function copyLastCommentary() {
+    if (!lastCommentary) {
+      setStatus("Nada que copiar");
+      return;
+    }
+
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(lastCommentary);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = lastCommentary;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        ta.style.top = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+
+      setStatus("Copiado");
+      setTimeout(function () {
+        if (!loading) setStatus(generatedComments.length ? "Listo" : "Esperando");
+      }, 1100);
+    } catch (_e) {
+      setStatus("No se pudo copiar");
+    }
+  }
+
+  function keepMenusAbove() {
+    [
+      ".v-menu__content",
+      ".menuable__content__active",
+      ".v-dialog__content",
+      ".v-overlay",
+      ".v-overlay__content",
+      ".v-select-list",
+      ".v-autocomplete__content",
+      ".v-menu",
+      ".md-menu-content",
+      "[role='menu']",
+      "[role='dialog']"
+    ].forEach(function (sel) {
+      document.querySelectorAll(sel).forEach(function (el) {
+        if (el && el.style) el.style.setProperty("z-index", MENU_Z, "important");
+      });
+    });
+  }
+
+  function isRectUsable(rect) {
+    return rect &&
+      rect.width >= 120 &&
+      rect.height >= 120 &&
+      rect.right > 20 &&
+      rect.bottom > 20 &&
+      rect.left < window.innerWidth - 20 &&
+      rect.top < window.innerHeight - 20;
+  }
+
+  function findCover() {
+    const selectors = [
+      "#containerCoverImage img",
+      "#containerCoverImage .itemImage img",
+      "#containerCoverImage .itemImage",
+      "#containerCoverImage",
+      ".now-playing__art img",
+      ".now-playing-art img",
+      ".playback-view__art img",
+      ".playback-art img",
+      ".album-art img",
+      ".cover-art img",
+      ".artwork img",
+      ".media-art img",
+      ".itemImage img",
+      ".itemImage",
+      ".v-image img",
+      ".v-responsive img"
+    ];
+
+    const candidates = [];
+
+    function addCandidate(el, boost) {
+      if (!el || !el.getBoundingClientRect) return;
+      if (el.closest && el.closest("[" + UI_ATTR + "='1']")) return;
+
+      const rect = el.getBoundingClientRect();
+      if (!isRectUsable(rect)) return;
+
+      const ratio = rect.width / Math.max(1, rect.height);
+      if (ratio < 0.62 || ratio > 1.50) return;
+
+      const minSide = Math.min(rect.width, rect.height);
+      const areaScore = minSide * minSide;
+      const squarePenalty = Math.abs(1 - ratio) * areaScore * 5.5;
+
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const centerPenalty =
+        Math.abs(cx - window.innerWidth / 2) * 8 +
+        Math.abs(cy - window.innerHeight / 2) * 6;
+
+      let score = areaScore - squarePenalty - centerPenalty + (boost || 0);
+
+      if (el.tagName && el.tagName.toLowerCase() === "img") score += 140000;
+      if (el.id === "containerCoverImage") score += 25000;
+      if (rect.width >= 220 && rect.height >= 220) score += 15000;
+
+      candidates.push({
+        el: el,
+        rect: rect,
+        score: score
+      });
+    }
+
+    selectors.forEach(function (sel) {
+      document.querySelectorAll(sel).forEach(function (node) {
+        if (!node || !node.getBoundingClientRect) return;
+        if (node.closest && node.closest("[" + UI_ATTR + "='1']")) return;
+
+        const tag = node.tagName ? node.tagName.toLowerCase() : "";
+
+        // Prioridad máxima: la imagen real de la portada.
+        if (tag === "img") {
+          addCandidate(node, 160000);
+        } else {
+          // Si el contenedor tiene una imagen dentro, también la valoramos.
+          if (node.querySelectorAll) {
+            node.querySelectorAll("img").forEach(function (img) {
+              addCandidate(img, 150000);
+            });
+          }
+
+          // El contenedor sirve como respaldo, pero con menos peso para evitar
+          // coger cajas demasiado anchas de Roon.
+          addCandidate(node, node.id === "containerCoverImage" ? 35000 : 5000);
+        }
+
+        const parent = node.closest && node.closest(
+          "#containerCoverImage, .album-art, .cover-art, .artwork, .media-art, .now-playing__art, .now-playing-art, .playback-view__art, .playback-art, .itemImage"
+        );
+
+        if (parent && parent !== node) {
+          addCandidate(parent, parent.id === "containerCoverImage" ? 25000 : 3000);
+        }
+      });
+    });
+
+    if (!candidates.length) return null;
+
+    candidates.sort(function (a, b) {
+      return b.score - a.score;
+    });
+
+    return candidates[0];
+  }
+
+  function schedulePosition() {
+    if (positionRaf) cancelAnimationFrame(positionRaf);
+    positionRaf = requestAnimationFrame(positionPanel);
+  }
+
+  function positionPanel() {
+    ensurePanel();
+    keepMenusAbove();
+
+    const cover = findCover();
+
+    if (!cover || !cover.rect) {
+      panel.style.display = "none";
+      return;
+    }
+
+    const rect = cover.rect;
+
+    if (!isRectUsable(rect)) {
+      panel.style.display = "none";
+      return;
+    }
+
+    let radius = "12px";
+    try {
+      const cs = window.getComputedStyle(cover.el);
+      if (cs && cs.borderRadius && cs.borderRadius !== "0px") {
+        radius = cs.borderRadius;
+      }
+    } catch (_e) {}
+
+    const mobile = isMobile();
+
+    // Margen interior respecto a la carátula.
+    // Así el cuadro queda encuadrado, sin tocar el borde de la portada.
+    const inset = mobile ? 12 : 16;
+
+    const innerLeft = Math.round(rect.left + inset);
+    const innerTop = Math.round(rect.top + inset);
+    const innerWidth = Math.max(140, Math.round(rect.width - inset * 2));
+    const innerHeight = Math.max(140, Math.round(rect.height - inset * 2));
+
+    const h = collapsed ? Math.min(innerHeight, mobile ? 86 : 74) : innerHeight;
+
+    panel.style.display = "block";
+    panel.style.visibility = "visible";
+    panel.style.pointerEvents = "auto";
+    panel.style.left = innerLeft + "px";
+    panel.style.top = innerTop + "px";
+    panel.style.width = innerWidth + "px";
+    panel.style.height = h + "px";
+    panel.style.maxWidth = innerWidth + "px";
+    panel.style.maxHeight = h + "px";
+    panel.style.borderRadius = radius;
+    panel.style.opacity = "1";
+    panel.style.transform = "translateY(0) scale(1)";
+    panel.style.overflow = "hidden";
+
+    if (shellEl) {
+      shellEl.style.width = "100%";
+      shellEl.style.height = "100%";
+      shellEl.style.borderRadius = "inherit";
+      shellEl.style.overflow = "hidden";
+    }
+
+    if (topEl) {
+      topEl.style.left = "0";
+      topEl.style.right = "0";
+      topEl.style.top = "0";
+      topEl.style.padding = mobile ? "8px 8px 0" : "12px 12px 0";
+      topEl.style.boxSizing = "border-box";
+    }
+
+    if (bottomEl) {
+      bottomEl.style.left = "0";
+      bottomEl.style.right = "0";
+      bottomEl.style.bottom = "0";
+      bottomEl.style.display = collapsed ? "none" : "flex";
+      bottomEl.style.top = mobile ? "auto" : "28%";
+      bottomEl.style.padding = mobile ? "34px 8px 8px" : "58px 12px 12px";
+      bottomEl.style.boxSizing = "border-box";
+      bottomEl.style.overflow = "hidden";
+    }
+
+    if (titleEl) titleEl.style.fontSize = mobile ? "15px" : "11px";
+    if (zoneEl) zoneEl.style.fontSize = mobile ? "17px" : "13px";
+
+    if (statusEl) {
+      statusEl.style.fontSize = mobile ? "14px" : "11px";
+      statusEl.style.maxWidth = mobile ? "150px" : "180px";
+      statusEl.style.overflow = "hidden";
+      statusEl.style.textOverflow = "ellipsis";
+    }
+
+    if (metaEl) {
+      metaEl.style.display = collapsed ? "none" : "block";
+      metaEl.style.fontSize = mobile ? "17px" : "14px";
+      metaEl.style.width = "100%";
+      metaEl.style.boxSizing = "border-box";
+    }
+
+    if (bodyEl) {
+      bodyEl.style.fontSize = mobile ? "19px" : "15px";
+      bodyEl.style.lineHeight = mobile ? "1.62" : "1.66";
+      bodyEl.style.width = "100%";
+      bodyEl.style.boxSizing = "border-box";
+      bodyEl.style.maxHeight = Math.max(110, Math.round(innerHeight * (mobile ? 0.30 : 0.40))) + "px";
+    }
+  }
+
+  function parseTrackFromZones(zones) {
+    if (!Array.isArray(zones) || !zones.length) return null;
+
+    const tracks = [];
+
+    for (let i = 0; i < zones.length; i++) {
+      const zone = zones[i];
+      if (!zone || !zone.now_playing || !zone.now_playing.three_line) continue;
+
+      const three = zone.now_playing.three_line;
+      const title = clean(three.line1 || "");
+      const artist = clean(three.line2 || "");
+      const album = clean(three.line3 || "");
+
+      if (!title && !artist && !album) continue;
+      if (norm(title) === "now playing") continue;
+      if (norm(title) === "nothing playing") continue;
+
+      tracks.push({
+        zoneId: zone.zone_id || "",
+        zoneName: clean(zone.display_name || ""),
+        title,
+        artist,
+        album
+      });
+    }
+
+    if (!tracks.length) return null;
+
+    // Prioridad 1: mantener la misma zona bloqueada.
+    // El fallo errático venía de coger siempre la primera zona del array.
+    if (lockedZoneId) {
+      const byZone = tracks.find(function (t) {
+        return t.zoneId && t.zoneId === lockedZoneId;
+      });
+
+      if (byZone) return byZone;
+    }
+
+    // Prioridad 2: mantener la misma pista aunque Roon mande metadatos parciales.
+    if (currentTrack) {
+      const same = tracks.find(function (t) {
+        return sameTrack(t, currentTrack);
+      });
+
+      if (same) return same;
+    }
+
+    return tracks[0];
+  }
+
+  async function fetchOneCommentary(track, index, signal) {
+    const res = await fetch("/api/llama/commentary", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: track.title || "",
+        artist: track.artist || "",
+        album: track.album || "",
+        single_comment: true,
+        comment_index: index
+      }),
+      signal: signal || undefined
+    });
+
+    const text = await res.text();
+    try {
+      return JSON.parse(text || "{}");
+    } catch (_e) {
+      return {
+        ok: false,
+        pending: true,
+        message: "Respuesta no válida del servidor.",
+        comment_index: index,
+        total_comments: 3
+      };
+    }
+  }
+
+  async function fetchOneCommentaryStream(track, index, handlers, signal) {
+    const res = await fetch("/api/llama/commentary/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream"
+      },
+      body: JSON.stringify({
+        title: track.title || "",
+        artist: track.artist || "",
+        album: track.album || "",
+        single_comment: true,
+        comment_index: index
+      }),
+      signal: signal || undefined
+    });
+
+    if (!res.ok || !res.body || !res.body.getReader) {
+      throw new Error("stream_not_available");
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalData = null;
+
+    function dispatchBlock(block) {
+      if (!block) return;
+
+      let eventName = "message";
+      const dataLines = [];
+      const lines = block.split(/\r?\n/);
+
+      lines.forEach(function (line) {
+        if (line.indexOf("event:") === 0) {
+          eventName = line.slice(6).trim() || "message";
+        } else if (line.indexOf("data:") === 0) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      });
+
+      if (!dataLines.length) return;
+
+      let data = {};
+      try {
+        data = JSON.parse(dataLines.join("\n") || "{}");
+      } catch (_e) {
+        data = {};
+      }
+
+      if (eventName === "start" && handlers && handlers.onStart) handlers.onStart(data);
+      else if (eventName === "facts" && handlers && handlers.onFacts) handlers.onFacts(data);
+      else if (eventName === "chunk" && handlers && handlers.onChunk) handlers.onChunk(data.text || "", data.full || "", data);
+      else if (eventName === "done") {
+        finalData = data;
+        if (handlers && handlers.onDone) handlers.onDone(data);
+      }
+    }
+
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+
+      buffer += decoder.decode(part.value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+
+      blocks.forEach(dispatchBlock);
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatchBlock(buffer);
+
+    return finalData || {
+      ok: false,
+      pending: true,
+      message: "La respuesta streaming terminó sin cierre.",
+      comment_index: index,
+      total_comments: 3
+    };
+  }
+
+  function waitReadable(ms, signal) {
+    return new Promise(function (resolve, reject) {
+      if (signal && signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+
+      const timer = setTimeout(function () {
+        cleanup();
+        resolve();
+      }, ms);
+
+      function onAbort() {
+        clearTimeout(timer);
+        cleanup();
+        reject(new DOMException("Aborted", "AbortError"));
+      }
+
+      function cleanup() {
+        if (signal) {
+          try { signal.removeEventListener("abort", onAbort); } catch (_e) {}
+        }
+      }
+
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+function delayBeforeNextComment(commentInfo) {
+    const now = Date.now();
+    const firstChunkAt = commentInfo && commentInfo.firstChunkAt ? commentInfo.firstChunkAt : now;
+    const elapsedSinceFirstVisible = Math.max(0, now - firstChunkAt);
+
+    let remaining = COMMENT_VISIBLE_FROM_FIRST_CHUNK_MS - elapsedSinceFirstVisible;
+
+    if (!Number.isFinite(remaining)) {
+      remaining = COMMENT_MIN_AFTER_FINISH_MS;
+    }
+
+    return Math.max(
+      COMMENT_MIN_AFTER_FINISH_MS,
+      Math.min(COMMENT_MAX_AFTER_FINISH_MS, remaining)
+    );
+  }
+
+  function startLoop() {
+    clearLoop();
+
+    if (!generatedComments.length) return;
+
+    loopIndex = generatedComments.length - 1;
+
+    function next() {
+      if (!currentTrack || !generatedComments.length || loading) return;
+
+      loopIndex = (loopIndex + 1) % generatedComments.length;
+      swapText(generatedComments[loopIndex]);
+      lastCommentary = commentaryCopyText(generatedComments);
+      setStatus("Listo · " + (loopIndex + 1) + "/" + generatedComments.length);
+
+      loopTimer = setTimeout(next, COMMENT_VISIBLE_FROM_FIRST_CHUNK_MS);
+    }
+
+    loopTimer = setTimeout(next, COMMENT_VISIBLE_FROM_FIRST_CHUNK_MS);
+  }
+
+  /* --- LOROPI: transición SOLO de la caja de comentarios --- */
+  let commentBoxToken = 0;
+  let commentBoxTimer = null;
+  let commentBoxRaf = 0;
+  let commentBoxReady = true;
+  let commentBoxPendingText = "";
+  let commentBoxPendingToken = 0;
+
+  function cancelCommentBoxTransition() {
+    if (commentBoxTimer) clearTimeout(commentBoxTimer);
+    commentBoxTimer = null;
+
+    if (commentBoxRaf) cancelAnimationFrame(commentBoxRaf);
+    commentBoxRaf = 0;
+
+    commentBoxReady = true;
+    commentBoxPendingText = "";
+    commentBoxPendingToken = 0;
+  }
+
+  function setCommentBoxBaseVisual() {
+    ensurePanel();
+    if (!bodyEl) return;
+
+    // Solo la caja de comentarios. No toca metaEl, bottomEl, topEl ni la caja de canción.
+    bodyEl.style.opacity = "1";
+    bodyEl.style.transform = "translateY(0) scale(1)";
+    bodyEl.style.filter = "blur(0)";
+  }
+
+  function paintCommentBoxText(text, token) {
+    ensurePanel();
+    if (!bodyEl) return;
+    if (token && token !== commentBoxToken) return;
+
+    bodyEl.textContent = text || "";
+    bodyEl.style.transition = "opacity .22s ease, transform .22s ease, filter .22s ease";
+    bodyEl.style.opacity = "1";
+    bodyEl.style.transform = "translateY(0) scale(1)";
+    bodyEl.style.filter = "blur(0)";
+
+    try { bodyEl.scrollTop = bodyEl.scrollHeight; } catch (_e) {}
+  }
+
+  function flushCommentBoxText(token) {
+    if (!commentBoxReady) return;
+    if (commentBoxPendingToken !== token) return;
+    if (commentBoxRaf) return;
+
+    commentBoxRaf = requestAnimationFrame(function () {
+      commentBoxRaf = 0;
+
+      if (commentBoxPendingToken !== token) return;
+      paintCommentBoxText(commentBoxPendingText, token);
+    });
+  }
+
+  function beginCommentBoxTransitionOnFirstChunk(index) {
+    ensurePanel();
+
+    cancelCommentBoxTransition();
+
+    const token = ++commentBoxToken;
+    commentBoxPendingToken = token;
+    commentBoxPendingText = "";
+
+    if (!bodyEl) {
+      commentBoxReady = true;
+      return token;
+    }
+
+    const previousText = clean(bodyEl.textContent || "");
+    const hasPrevious = previousText.length > 0;
+
+    // Comentario 1 o caja vacía: no hay transición de salida.
+    if (index <= 1 || !hasPrevious) {
+      commentBoxReady = true;
+      bodyEl.textContent = "";
+      bodyEl.style.transition = "none";
+      bodyEl.style.opacity = "1";
+      bodyEl.style.transform = "translateY(0) scale(1)";
+      bodyEl.style.filter = "blur(0)";
+      return token;
+    }
+
+    // Comentarios 2/3 y 3/3:
+    // la caja de canción/artista/álbum permanece intacta.
+    // Solo el texto/caja de comentario se desvanece.
+    commentBoxReady = false;
+
+    bodyEl.style.transition = "none";
+    bodyEl.style.opacity = "1";
+    bodyEl.style.transform = "translateY(0) scale(1)";
+    bodyEl.style.filter = "blur(0)";
+
+    // Forzar reflow para que la transición sea visible.
+    void bodyEl.offsetHeight;
+
+    bodyEl.style.transition = "opacity .55s ease, transform .55s ease, filter .55s ease";
+    bodyEl.style.opacity = "0";
+    bodyEl.style.transform = "translateY(-8px) scale(.992)";
+    bodyEl.style.filter = "blur(4px)";
+
+    commentBoxTimer = setTimeout(function () {
+      if (token !== commentBoxToken || !bodyEl) return;
+
+      commentBoxTimer = null;
+
+      bodyEl.textContent = "";
+      bodyEl.style.transition = "none";
+      bodyEl.style.opacity = "0";
+      bodyEl.style.transform = "translateY(8px) scale(.992)";
+      bodyEl.style.filter = "blur(3px)";
+
+      try { bodyEl.scrollTop = 0; } catch (_e) {}
+
+      commentBoxReady = true;
+      flushCommentBoxText(token);
+    }, 560);
+
+    return token;
+  }
+
+  function queueCommentBoxStreamText(text, token) {
+    if (!token) token = commentBoxToken;
+
+    commentBoxPendingToken = token;
+    commentBoxPendingText = text || "";
+
+    if (!commentBoxReady) return;
+
+    flushCommentBoxText(token);
+  }
+
+  function finishCommentBoxStreamText(text, token) {
+    if (!token) token = commentBoxToken;
+
+    commentBoxPendingToken = token;
+    commentBoxPendingText = text || "";
+    commentBoxReady = true;
+
+    flushCommentBoxText(token);
+  }
+  /* --- FIN LOROPI: transición SOLO de la caja de comentarios --- */
+
+
+  async function getOneComment(track, index, controller, seq) {
+    let streamedText = "";
+    let finalData = null;
+    let visualToken = 0;
+    let firstChunkAt = 0;
+
+    try {
+      finalData = await fetchOneCommentaryStream(track, index, {
+        onStart: function () {
+          if (seq !== requestSeq) return;
+
+          // No se borra nada aquí.
+          // El comentario anterior permanece visible hasta que llega el primer chunk real.
+          setStatus(index === 1 ? "Redactando 1/3" : "Esperando IA · " + index + "/3");
+
+          if (index === 1 && bodyEl && !clean(bodyEl.textContent || "")) {
+            setText(PENDING_TEXT);
+          }
+        },
+        onFacts: function () {
+          if (seq !== requestSeq) return;
+
+          // La caja de artista/canción/álbum sigue intacta.
+          setStatus(index === 1 ? "Redactando 1/3" : "Esperando IA · " + index + "/3");
+        },
+        onChunk: function (_chunk, full) {
+          if (seq !== requestSeq) return;
+
+          // Aquí empieza realmente a contar el tiempo de lectura.
+          if (!firstChunkAt) {
+            firstChunkAt = Date.now();
+          }
+
+          // Al primer chunk real empieza la transición SOLO de la caja de comentarios.
+          if (!visualToken) {
+            visualToken = beginCommentBoxTransitionOnFirstChunk(index);
+          }
+
+          streamedText = full || streamedText || "";
+          setStatus("Redactando " + index + "/3");
+
+          // Si la transición aún está terminando, el texto queda preparado
+          // y aparece en cuanto la caja termina el fundido.
+          queueCommentBoxStreamText(streamedText || PENDING_TEXT, visualToken);
+
+          lastCommentary = commentaryCopyText(
+            generatedComments.concat([streamedText]).filter(Boolean)
+          );
+
+          updateButtons();
+        },
+        onDone: function () {}
+      }, controller ? controller.signal : null);
+    } catch (err) {
+      if (err && err.name === "AbortError") throw err;
+
+      finalData = await fetchOneCommentary(track, index, controller ? controller.signal : null);
+
+      if (!firstChunkAt) {
+        firstChunkAt = Date.now();
+      }
+
+      if (!visualToken) {
+        visualToken = beginCommentBoxTransitionOnFirstChunk(index);
+      }
+    }
+
+    const finalText = clean((finalData && finalData.commentary) || streamedText || "");
+
+    return {
+      text: finalText || "Comentario no disponible para esta pista.",
+      data: finalData || {},
+      visualToken: visualToken,
+      firstChunkAt: firstChunkAt || Date.now()
+    };
+  }
+
+  async function requestCommentary(track, force) {
+    track = track || {};
+
+    if (currentTrack && sameTrack(track, currentTrack)) {
+      track = mergeTrack(currentTrack, track);
+    } else {
+      track = {
+        zoneId: track.zoneId || "",
+        zoneName: clean(track.zoneName || ""),
+        title: clean(track.title || ""),
+        artist: clean(track.artist || ""),
+        album: clean(track.album || "")
+      };
+    }
+
+    const key = trackKey(track);
+
+    if (!track.title && !track.artist && !track.album) return;
+
+    if (loading) {
+      if (currentTrack && sameTrack(track, currentTrack)) {
+        currentTrack = mergeTrack(currentTrack, track);
+        return;
+      }
+
+      pendingTrack = track;
+      requestSeq += 1;
+      clearActiveRequest();
+      loading = false;
+
+      cancelCommentBoxTransition();
+      setMeta(track);
+      setBadge(false);
+      setText("");
+      setStatus("Cambiando pista…");
+      updateButtons();
+
+      setTimeout(function () {
+        if (!pendingTrack) return;
+
+        const next = pendingTrack;
+        pendingTrack = null;
+        requestCommentary(next, true);
+      }, 0);
+
+      return;
+    }
+
+    if (!force && currentTrack && sameTrack(track, currentTrack) && currentKey === key) {
+      currentTrack = mergeTrack(currentTrack, track);
+      return;
+    }
+
+    clearLoop();
+    clearActiveRequest();
+    cancelCommentBoxTransition();
+
+    currentTrack = track;
+    currentKey = key;
+
+    if (typeof lockedZoneId !== "undefined") lockedZoneId = track.zoneId || "";
+    if (typeof pendingDifferentKey !== "undefined") pendingDifferentKey = "";
+    if (typeof pendingDifferentCount !== "undefined") pendingDifferentCount = 0;
+
+    loading = true;
+    pendingTrack = null;
+    generatedComments = [];
+    lastCommentary = "";
+
+    const seq = ++requestSeq;
+    const controller = window.AbortController ? new AbortController() : null;
+    activeController = controller;
+
+    // Solo al empezar una pista nueva se actualizan metadatos.
+    // Esta caja queda siempre visible durante toda la reproducción.
+    setMeta(track);
+    setBadge(false);
+    setText("");
+    setStatus("Redactando 1/3");
+    updateButtons();
+
+    try {
+      for (let i = 1; i <= 3; i++) {
+        if (seq !== requestSeq) return;
+
+        // Para comentarios 2 y 3 NO borramos todavía.
+        // El comentario anterior sigue visible hasta el primer chunk real del nuevo.
+        setStatus(i === 1 ? "Redactando 1/3" : "Esperando IA · " + i + "/3");
+
+        const one = await getOneComment(track, i, controller, seq);
+
+        if (seq !== requestSeq) return;
+
+        generatedComments[i - 1] = one.text;
+
+        finishCommentBoxStreamText(one.text, one.visualToken);
+
+        lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
+        setStatus("Listo · " + i + "/3");
+        updateButtons();
+
+        if (i < 3) {
+          await waitReadable(delayBeforeNextComment(one), controller ? controller.signal : null);
+        }
+      }
+
+      if (seq !== requestSeq) return;
+
+      loading = false;
+      activeController = null;
+      setStatus("Listo · 3/3");
+      startLoop();
+      updateButtons();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+
+      if (seq === requestSeq) {
+        setStatus("Sin respuesta");
+        setText("Comentario no disponible en este momento. Pulsa ↻ para reintentar.");
+      }
+
+      loading = false;
+      activeController = null;
+      updateButtons();
+    } finally {
+      if (activeController === controller) activeController = null;
+
+      loading = false;
+      updateButtons();
+
+      if (pendingTrack) {
+        const next = pendingTrack;
+        pendingTrack = null;
+
+        if (!sameTrack(next, track)) {
+          setTimeout(function () {
+            requestCommentary(next, true);
+          }, 0);
+        }
+      }
+    }
+  }
+
+  function handleZones(zones) {
+    const track = parseTrackFromZones(zones);
+
+    if (!track) {
+      emptyPolls += 1;
+
+      if (loading || currentTrack || emptyPolls < EMPTY_GRACE_POLLS) {
+        schedulePosition();
+        return;
+      }
+
+      currentTrack = null;
+      currentKey = "";
+      lockedZoneId = "";
+      pendingDifferentKey = "";
+      pendingDifferentCount = 0;
+      generatedComments = [];
+      lastCommentary = "";
+      clearLoop();
+      clearActiveRequest();
+
+      setMeta(null);
+      setBadge(false);
+      setStatus("Sin reproducción");
+      setText("Activa la extensión y reproduce una pista.");
+      updateButtons();
+      schedulePosition();
+      return;
+    }
+
+    emptyPolls = 0;
+
+    if (currentTrack && sameTrack(track, currentTrack)) {
+      currentTrack = mergeTrack(currentTrack, track);
+      if (!lockedZoneId && track.zoneId) lockedZoneId = track.zoneId;
+      pendingDifferentKey = "";
+      pendingDifferentCount = 0;
+      schedulePosition();
+      return;
+    }
+
+    if (loading) {
+      // Si llega una pista diferente mientras se redacta,
+      // hay que cortar el comentario anterior. Si no, se queda
+      // comentario viejo sobre portada nueva.
+      pendingTrack = track;
+      requestSeq += 1;
+      clearActiveRequest();
+      loading = false;
+
+      setMeta(track);
+      setBadge(false);
+      setText("");
+      setStatus("Cambiando pista…");
+      updateButtons();
+
+      setTimeout(function () {
+        if (!pendingTrack) return;
+        const next = pendingTrack;
+        pendingTrack = null;
+        requestCommentary(next, true);
+      }, 0);
+
+      schedulePosition();
+      return;
+    }
+
+    const newKey = trackKey(track);
+
+    if (currentKey && newKey && newKey !== currentKey) {
+      if (newKey === pendingDifferentKey) {
+        pendingDifferentCount += 1;
+      } else {
+        pendingDifferentKey = newKey;
+        pendingDifferentCount = 1;
+      }
+
+      // Fuera de redacción esperamos dos lecturas para evitar falsos cambios.
+      if (pendingDifferentCount < NEW_TRACK_CONFIRM_POLLS) {
+        schedulePosition();
+        return;
+      }
+    }
+
+    pendingDifferentKey = "";
+    pendingDifferentCount = 0;
+    requestCommentary(track, false);
+    schedulePosition();
+  }
+
+  function requestZoneUpdate() {
+    if (socket && socket.connected) {
+      socket.emit("getZone");
+    }
+  }
+
+  function connectSocket() {
+    ensurePanel();
+
+    if (typeof io === "undefined") {
+      setStatus("Sin Socket.IO");
+      setText("Socket.IO no está disponible en esta vista.");
+      return;
+    }
+
+    if (socket) {
+      try {
+        socket.off("connect");
+        socket.off("disconnect");
+        socket.off("connect_error");
+        socket.off("zoneStatus");
+        socket.close();
+      } catch (_e) {}
+      socket = null;
+    }
+
+    socket = io();
+
+    socket.on("connect", function () {
+      setStatus("Conectado");
+      requestZoneUpdate();
+    });
+
+    socket.on("disconnect", function () {
+      setStatus("Desconectado");
+    });
+
+    socket.on("connect_error", function () {
+      setStatus("Error de conexión");
+    });
+
+    socket.on("zoneStatus", handleZones);
+  }
+
+  function startPolling() {
+    if (pollTimer) clearInterval(pollTimer);
+
+    pollTimer = setInterval(function () {
+      if (!document.hidden && !loading) requestZoneUpdate();
+      schedulePosition();
+    }, isMobile() ? 3500 : 2200);
+  }
+
+  function startPositionWatcher() {
+    if (posTimer) clearInterval(posTimer);
+    posTimer = setInterval(schedulePosition, 900);
+  }
+
+  function boot() {
+    removeOldPanel();
+    ensurePanel();
+    connectSocket();
+    startPolling();
+    startPositionWatcher();
+
+    on(window, "resize", schedulePosition);
+    on(window, "scroll", schedulePosition, { passive: true });
+
+    on(window, "focus", function () {
+      requestZoneUpdate();
+      schedulePosition();
+    });
+
+    on(document, "visibilitychange", function () {
+      if (!document.hidden) {
+        requestZoneUpdate();
+        schedulePosition();
+      }
+    });
+
+    setStatus("Esperando");
+    setText("Esperando información de reproducción...");
+    updateButtons();
+    schedulePosition();
+  }
+
+  window.__llamaCommentaryDestroy = function () {
+    clearLoop();
+    clearActiveRequest();
+
+    try { if (pollTimer) clearInterval(pollTimer); } catch (_e) {}
+    try { if (posTimer) clearInterval(posTimer); } catch (_e) {}
+    try { if (positionRaf) cancelAnimationFrame(positionRaf); } catch (_e) {}
+
+    try {
+      if (socket) {
+        socket.off("connect");
+        socket.off("disconnect");
+        socket.off("connect_error");
+        socket.off("zoneStatus");
+        socket.close();
+      }
+    } catch (_e) {}
+
+    destroyFns.forEach(function (fn) {
+      try { fn(); } catch (_e) {}
+    });
+
+    destroyFns = [];
+    removeOldPanel();
+  };
+
+  if (document.readyState === "loading") {
+    on(document, "DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();

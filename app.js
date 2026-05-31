@@ -28,7 +28,7 @@ var settingsGuardByZone = {};
 const LLAMA_PROXY_HOST = process.env.LLAMA_PROXY_HOST || "127.0.0.1";
 const LLAMA_PROXY_PORT = parseInt(process.env.LLAMA_PROXY_PORT || "8099", 10);
 const LLAMA_PROXY_TIMEOUT_MS = parseInt(
-  process.env.LLAMA_PROXY_TIMEOUT_MS || "15000",
+  process.env.LLAMA_PROXY_TIMEOUT_MS || "120000",
   10
 );
 
@@ -68,96 +68,6 @@ function proxyLlamaCommentary(payload) {
     });
 
     req.on("error", reject);
-    req.write(body);
-    req.end();
-  });
-}
-
-function proxyLlamaCommentaryStream(payload, clientRes) {
-  return new Promise(function(resolve) {
-    const body = JSON.stringify(payload || {});
-    const options = {
-      host: LLAMA_PROXY_HOST,
-      port: LLAMA_PROXY_PORT,
-      path: "/api/llama/commentary/stream",
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(body)
-      }
-    };
-
-    let settled = false;
-
-    function finish() {
-      if (settled) return;
-      settled = true;
-      resolve();
-    }
-
-    function writeSseError(message) {
-      try {
-        if (!clientRes.headersSent) {
-          clientRes.writeHead(200, {
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
-          });
-        }
-        clientRes.write("event: done\n");
-        clientRes.write("data: " + JSON.stringify({
-          ok: false,
-          pending: false,
-          commentary: "",
-          error: message || "llama_stream_bridge_failed"
-        }) + "\n\n");
-      } catch (_e) {}
-      try { if (!clientRes.writableEnded) clientRes.end(); } catch (_e2) {}
-      finish();
-    }
-
-    const req = http.request(options, function(proxyRes) {
-      try {
-        clientRes.writeHead(proxyRes.statusCode || 200, {
-          "Content-Type": "text/event-stream; charset=utf-8",
-          "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
-          "Connection": "keep-alive",
-          "X-Accel-Buffering": "no"
-        });
-      } catch (_e) {}
-
-      proxyRes.on("data", function(chunk) {
-        try {
-          if (!clientRes.writableEnded) clientRes.write(chunk);
-        } catch (_e) {}
-      });
-
-      proxyRes.on("end", function() {
-        try { if (!clientRes.writableEnded) clientRes.end(); } catch (_e) {}
-        finish();
-      });
-
-      proxyRes.on("error", function(err) {
-        console.error("llama stream proxy response error:", err.message);
-        writeSseError("llama_stream_proxy_response_error");
-      });
-    });
-
-    req.setTimeout(Math.max(LLAMA_PROXY_TIMEOUT_MS, 180000), function() {
-      req.destroy(new Error("llama proxy stream timeout"));
-    });
-
-    req.on("error", function(err) {
-      console.error("llama stream bridge error:", err.message);
-      writeSseError("llama_stream_bridge_failed");
-    });
-
-    clientRes.on("close", function() {
-      try { req.destroy(); } catch (_e) {}
-      finish();
-    });
-
     req.write(body);
     req.end();
   });
@@ -632,19 +542,8 @@ function startServer(port) {
 
   server.on("error", function(err) {
     if (err.code === "EADDRINUSE") {
-      console.log("Port " + port + " is in use. Attempting to free it...");
-      try {
-        execSync("fuser -k " + port + "/tcp", { stdio: "ignore" });
-        console.log("Killed process on port " + port + ". Restarting...");
-        server.listen(port);
-      } catch (e) {
-        console.error(
-          "Could not kill process on port " +
-            port +
-            ". Please manually kill it or use -p to specify a different port."
-        );
-        process.exit(1);
-      }
+      console.error("Port " + port + " is already in use. Exiting.");
+      process.exit(1);
     } else {
       throw err;
     }
@@ -992,6 +891,248 @@ app.options("/api/llama/commentary", function(req, res) {
 app.options("/api/llama/commentary/stream", function(req, res) {
   res.sendStatus(204);
 });
+
+
+/* LOROPI_COMMENTARY_500_PROXY_PATCH_START */
+/*
+  Parche LoroPI:
+  Evita 500 en /api/llama/commentary y /api/llama/commentary/stream.
+  Hace de puente estable hacia el proxy real en 127.0.0.1:8099.
+  Si el proxy falla, devuelve respuesta válida en vez de romper la web.
+*/
+app.use(["/api/llama/commentary", "/api/llama/commentary/stream"], async function loropiCommentarySafeProxy(req, res, next) {
+  if (req.method !== "POST") return next();
+
+  const isStream = String(req.originalUrl || req.url || "").split("?")[0].endsWith("/stream");
+
+  function fallbackText(msg) {
+    return msg || "Comentario IA no disponible ahora mismo. Revisa el proxy de comentarios y Ollama.";
+  }
+
+  function fallbackJson(payload, msg, extra) {
+    const text = fallbackText(msg);
+    const idx = Number(payload && payload.comment_index ? payload.comment_index : 1) || 1;
+
+    const base = Object.assign({
+      ok: false,
+      pending: true,
+      message: text,
+      proxy_fallback: true
+    }, extra || {});
+
+    if (payload && payload.single_comment) {
+      return Object.assign(base, {
+        commentary: text,
+        comment_index: idx,
+        total_comments: 3
+      });
+    }
+
+    return Object.assign(base, {
+      commentary: text,
+      commentaries: [text]
+    });
+  }
+
+  function sendSseFallback(msg) {
+    if (res.headersSent) return;
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.write("event: start\n");
+    res.write("data: {\"ok\":false,\"proxy_fallback\":true}\n\n");
+    res.write("event: chunk\n");
+    res.write("data: " + JSON.stringify({ text: fallbackText(msg), full: fallbackText(msg) }) + "\n\n");
+    res.write("event: done\n");
+    res.write("data: " + JSON.stringify({ ok: false, proxy_fallback: true, commentary: fallbackText(msg), commentaries: [fallbackText(msg)] }) + "\n\n");
+    res.end();
+  }
+
+  async function readPayload() {
+    if (req.body && typeof req.body === "object" && Object.keys(req.body).length) {
+      return req.body;
+    }
+
+    return await new Promise((resolve) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        try {
+          resolve(raw ? JSON.parse(raw) : {});
+        } catch (_e) {
+          resolve({});
+        }
+      });
+      req.on("error", () => resolve({}));
+    });
+  }
+
+  async function fetchWithTimeout(url, options, ms) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => {
+      try { controller.abort(); } catch (_e) {}
+    }, ms || 120000) : null;
+
+    try {
+      return await fetch(url, Object.assign({}, options || {}, controller ? { signal: controller.signal } : {}));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function collectStreamAsJson(payload) {
+    const streamUrl = "http://127.0.0.1:8099/api/llama/commentary/stream";
+    const upstream = await fetchWithTimeout(streamUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream"
+      },
+      body: JSON.stringify(payload || {})
+    }, 120000);
+
+    if (!upstream.ok || !upstream.body || !upstream.body.getReader) {
+      return null;
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let full = "";
+    let finalData = null;
+
+    function dispatch(block) {
+      if (!block) return;
+
+      let eventName = "message";
+      const dataLines = [];
+
+      block.split(/\r?\n/).forEach((line) => {
+        if (line.indexOf("event:") === 0) {
+          eventName = line.slice(6).trim() || "message";
+        } else if (line.indexOf("data:") === 0) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      });
+
+      if (!dataLines.length) return;
+
+      let data = {};
+      try {
+        data = JSON.parse(dataLines.join("\n") || "{}");
+      } catch (_e) {
+        data = {};
+      }
+
+      if (eventName === "chunk") {
+        full = data.full || full || data.text || "";
+      }
+
+      if (eventName === "done") {
+        finalData = data;
+      }
+    }
+
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+
+      buffer += decoder.decode(part.value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+      blocks.forEach(dispatch);
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatch(buffer);
+
+    const commentary = String((finalData && finalData.commentary) || full || "").trim();
+    const commentaries = finalData && Array.isArray(finalData.commentaries) ? finalData.commentaries : null;
+
+    if (!commentary && !commentaries) return null;
+
+    if (payload && payload.single_comment) {
+      return {
+        ok: true,
+        commentary: commentary || (commentaries && commentaries[0]) || "",
+        comment_index: Number(payload.comment_index || 1) || 1,
+        total_comments: 3,
+        from_stream_fallback: true
+      };
+    }
+
+    return {
+      ok: true,
+      commentary: commentary || (commentaries && commentaries[0]) || "",
+      commentaries: commentaries || [commentary],
+      from_stream_fallback: true
+    };
+  }
+
+  try {
+    const payload = await readPayload();
+    const upstreamUrl = "http://127.0.0.1:8099" + (req.originalUrl || req.url || "/api/llama/commentary");
+
+    const upstream = await fetchWithTimeout(upstreamUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": isStream ? "text/event-stream" : "application/json"
+      },
+      body: JSON.stringify(payload || {})
+    }, isStream ? 180000 : 120000);
+
+    if (isStream) {
+      res.status(200);
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+
+      if (!upstream.ok || !upstream.body) {
+        return sendSseFallback("El proxy de comentarios respondió mal: HTTP " + upstream.status);
+      }
+
+      const { Readable } = require("node:stream");
+      return Readable.fromWeb(upstream.body).pipe(res);
+    }
+
+    const text = await upstream.text().catch(() => "");
+
+    if (!upstream.ok) {
+      const recovered = await collectStreamAsJson(payload).catch(() => null);
+      if (recovered) return res.status(200).json(recovered);
+
+      return res.status(200).json(
+        fallbackJson(payload, "El proxy de comentarios respondió con HTTP " + upstream.status, {
+          upstream_status: upstream.status,
+          upstream_body: text.slice(0, 500)
+        })
+      );
+    }
+
+    try {
+      return res.status(200).json(JSON.parse(text || "{}"));
+    } catch (_e) {
+      return res.status(200).json(
+        fallbackJson(payload, "El proxy devolvió una respuesta no JSON.", {
+          upstream_body: text.slice(0, 500)
+        })
+      );
+    }
+  } catch (err) {
+    const msg = err && err.name === "AbortError"
+      ? "Tiempo agotado esperando al proxy de comentarios."
+      : "No se pudo conectar con el proxy de comentarios en 127.0.0.1:8099.";
+
+    if (isStream) return sendSseFallback(msg);
+    return res.status(200).json(fallbackJson({}, msg, {
+      error: err && err.message ? err.message : String(err)
+    }));
+  }
+});
+/* LOROPI_COMMENTARY_500_PROXY_PATCH_END */
+
 
 app.post("/api/llama/commentary/stream", function(req, res) {
   var body = req.body || {};

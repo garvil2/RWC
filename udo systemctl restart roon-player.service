@@ -1,0 +1,1091 @@
+[1mdiff --git a/app.js b/app.js[m
+[1mindex 5bc3521..1d25824 100644[m
+[1m--- a/app.js[m
+[1m+++ b/app.js[m
+[36m@@ -1,1045 +1,50 @@[m
+[31m-// app.js actualizado[m
+[31m-"use strict";[m
+[31m-[m
+[31m-const http = require("http");[m
+[31m-const { execSync } = require("child_process");[m
+[31m-[m
+[31m-// Setup general variables[m
+[31m-var defaultListenPort = 8080;[m
+[31m-[m
+[31m-var core, transport;[m
+[31m-var pairStatus = 0;[m
+[31m-var zoneStatus = [];[m
+[31m-var zoneList = [];[m
+[31m-[m
+[31m-// Anti-duplicate transport settings guard (agresivo)[m
+[31m-const CHANGE_SETTING_LOCK_MS = parseInt([m
+[31m-  process.env.CHANGE_SETTING_LOCK_MS || "1500",[m
+[31m-  10[m
+[31m-);[m
+[31m-const CHANGE_SETTING_REPEAT_WINDOW_MS = parseInt([m
+[31m-  process.env.CHANGE_SETTING_REPEAT_WINDOW_MS || "4000",[m
+[31m-  10[m
+[31m-);[m
+[31m-[m
+[31m-var settingsGuardByZone = {};[m
+[31m-[m
+[31m-// Llama bridge config[m
+[31m-const LLAMA_PROXY_HOST = process.env.LLAMA_PROXY_HOST || "127.0.0.1";[m
+[31m-const LLAMA_PROXY_PORT = parseInt(process.env.LLAMA_PROXY_PORT || "8099", 10);[m
+[31m-const LLAMA_PROXY_TIMEOUT_MS = parseInt([m
+[31m-  process.env.LLAMA_PROXY_TIMEOUT_MS || "15000",[m
+[31m-  10[m
+[31m-);[m
+[31m-[m
+[31m-function proxyLlamaCommentary(payload) {[m
+[31m-  return new Promise((resolve, reject) => {[m
+[31m-    const body = JSON.stringify(payload || {});[m
+[31m-    const options = {[m
+[31m-      host: LLAMA_PROXY_HOST,[m
+[31m-      port: LLAMA_PROXY_PORT,[m
+[31m-      path: "/api/llama/commentary",[m
+[31m-      method: "POST",[m
+[31m-      headers: {[m
+[31m-        "Content-Type": "application/json",[m
+[31m-        "Content-Length": Buffer.byteLength(body)[m
+[31m-      }[m
+[31m-    };[m
+[31m-[m
+[31m-    const req = http.request(options, function(proxyRes) {[m
+[31m-      let raw = "";[m
+[31m-[m
+[31m-      proxyRes.on("data", function(chunk) {[m
+[31m-        raw += chunk;[m
+[31m-      });[m
+[31m-[m
+[31m-      proxyRes.on("end", function() {[m
+[31m-        try {[m
+[31m-          const parsed = JSON.parse(raw || "{}");[m
+[31m-          resolve(parsed);[m
+[31m-        } catch (_err) {[m
+[31m-          reject(new Error("invalid proxy json"));[m
+[31m-        }[m
+[31m-      });[m
+[31m-    });[m
+[31m-[m
+[31m-    req.setTimeout(LLAMA_PROXY_TIMEOUT_MS, function() {[m
+[31m-      req.destroy(new Error("llama proxy timeout"));[m
+[31m-    });[m
+[31m-[m
+[31m-    req.on("error", reject);[m
+[31m-    req.write(body);[m
+[31m-    req.end();[m
+[31m-  });[m
+[31m-}[m
+[31m-[m
+[31m-function proxyLlamaCommentaryStream(payload, clientRes) {[m
+[31m-  return new Promise(function(resolve) {[m
+[31m-    const body = JSON.stringify(payload || {});[m
+[31m-    const options = {[m
+[31m-      host: LLAMA_PROXY_HOST,[m
+[31m-      port: LLAMA_PROXY_PORT,[m
+[31m-      path: "/api/llama/commentary/stream",[m
+[31m-      method: "POST",[m
+[31m-      headers: {[m
+[31m-        "Content-Type": "application/json",[m
+[31m-        "Content-Length": Buffer.byteLength(body)[m
+[31m-      }[m
+[31m-    };[m
+[31m-[m
+[31m-    let settled = false;[m
+[31m-[m
+[31m-    function finish() {[m
+[31m-      if (settled) return;[m
+[31m-      settled = true;[m
+[31m-      resolve();[m
+[31m-    }[m
+[31m-[m
+[31m-    function writeSseError(message) {[m
+[31m-      try {[m
+[31m-        if (!clientRes.headersSent) {[m
+[31m-          clientRes.writeHead(200, {[m
+[31m-            "Content-Type": "text/event-stream; charset=utf-8",[m
+[31m-            "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",[m
+[31m-            "Connection": "keep-alive",[m
+[31m-            "X-Accel-Buffering": "no"[m
+[31m-          });[m
+[31m-        }[m
+[31m-        clientRes.write("event: done\n");[m
+[31m-        clientRes.write("data: " + JSON.stringify({[m
+[31m-          ok: false,[m
+[31m-          pending: false,[m
+[31m-          commentary: "",[m
+[31m-          error: message || "llama_stream_bridge_failed"[m
+[31m-        }) + "\n\n");[m
+[31m-      } catch (_e) {}[m
+[31m-      try { if (!clientRes.writableEnded) clientRes.end(); } catch (_e2) {}[m
+[31m-      finish();[m
+[31m-    }[m
+[31m-[m
+[31m-    const req = http.request(options, function(proxyRes) {[m
+[31m-      try {[m
+[31m-        clientRes.writeHead(proxyRes.statusCode || 200, {[m
+[31m-          "Content-Type": "text/event-stream; charset=utf-8",[m
+[31m-          "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",[m
+[31m-          "Connection": "keep-alive",[m
+[31m-          "X-Accel-Buffering": "no"[m
+[31m-        });[m
+[31m-      } catch (_e) {}[m
+[31m-[m
+[31m-      proxyRes.on("data", function(chunk) {[m
+[31m-        try {[m
+[31m-          if (!clientRes.writableEnded) clientRes.write(chunk);[m
+[31m-        } catch (_e) {}[m
+[31m-      });[m
+[31m-[m
+[31m-      proxyRes.on("end", function() {[m
+[31m-        try { if (!clientRes.writableEnded) clientRes.end(); } catch (_e) {}[m
+[31m-        finish();[m
+[31m-      });[m
+[31m-[m
+[31m-      proxyRes.on("error", function(err) {[m
+[31m-        console.error("llama stream proxy response error:", err.message);[m
+[31m-        writeSseError("llama_stream_proxy_response_error");[m
+[31m-      });[m
+[31m-    });[m
+[31m-[m
+[31m-    req.setTimeout(Math.max(LLAMA_PROXY_TIMEOUT_MS, 180000), function() {[m
+[31m-      req.destroy(new Error("llama proxy stream timeout"));[m
+[31m-    });[m
+[31m-[m
+[31m-    req.on("error", function(err) {[m
+[31m-      console.error("llama stream bridge error:", err.message);[m
+[31m-      writeSseError("llama_stream_bridge_failed");[m
+[31m-    });[m
+[31m-[m
+[31m-    clientRes.on("close", function() {[m
+[31m-      try { req.destroy(); } catch (_e) {}[m
+[31m-      finish();[m
+[31m-    });[m
+[31m-[m
+[31m-    req.write(body);[m
+[31m-    req.end();[m
+[31m-  });[m
+[31m-}[m
+[31m-[m
+[31m-function proxyLlamaCommentaryStreamEvents(payload, handlers) {[m
+[31m-  return new Promise(function(resolve) {[m
+[31m-    const body = JSON.stringify(payload || {});[m
+[31m-    const options = {[m
+[31m-      host: LLAMA_PROXY_HOST,[m
+[31m-      port: LLAMA_PROXY_PORT,[m
+[31m-      path: "/api/llama/commentary/stream",[m
+[31m-      method: "POST",[m
+[31m-      headers: {[m
+[31m-        "Content-Type": "application/json",[m
+[31m-        "Content-Length": Buffer.byteLength(body)[m
+[31m-      }[m
+[31m-    };[m
+[31m-[m
+[31m-    let settled = false;[m
+[31m-    let rawBuffer = "";[m
+[31m-[m
+[31m-    function finish() {[m
+[31m-      if (settled) return;[m
+[31m-      settled = true;[m
+[31m-      resolve();[m
+[31m-    }[m
+[31m-[m
+[31m-    function emitBlock(block) {[m
+[31m-      if (!block || !block.trim()) return;[m
+[31m-[m
+[31m-      var ev = "message";[m
+[31m-      var data = null;[m
+[31m-      var lines = block.split(/\r?\n/);[m
+[31m-[m
+[31m-      for (var i = 0; i < lines.length; i++) {[m
+[31m-        var line = lines[i] || "";[m
+[31m-        if (!line) continue;[m
+[31m-[m
+[31m-        if (line.indexOf("event:") === 0) {[m
+[31m-          ev = line.slice(6).trim() || "message";[m
+[31m-        } else if (line.indexOf("data:") === 0) {[m
+[31m-          data = line.slice(5).trim();[m
+[31m-        }[m
+[31m-      }[m
+[31m-[m
+[31m-      var parsed = null;[m
+[31m-      if (data != null) {[m
+[31m-        try {[m
+[31m-          parsed = JSON.parse(data);[m
+[31m-        } catch (_e) {[m
+[31m-          parsed = { raw: data };[m
+[31m-        }[m
+[31m-      }[m
+[31m-[m
+[31m-      if (handlers && typeof handlers.onEvent === "function") {[m
+[31m-        handlers.onEvent(ev, parsed, block);[m
+[31m-      }[m
+[31m-[m
+[31m-      if (ev === "done") finish();[m
+[31m-    }[m
+[31m-[m
+[31m-    const req = http.request(options, function(proxyRes) {[m
+[31m-      proxyRes.on("data", function(chunk) {[m
+[31m-        rawBuffer += chunk.toString("utf8");[m
+[31m-        var parts = rawBuffer.split(/\r?\n\r?\n/);[m
+[31m-        rawBuffer = parts.pop() || "";[m
+[31m-        for (var i = 0; i < parts.length; i++) {[m
+[31m-          emitBlock(parts[i]);[m
+[31m-        }[m
+[31m-      });[m
+[31m-[m
+[31m-      proxyRes.on("end", function() {[m
+[31m-        if (rawBuffer.trim()) emitBlock(rawBuffer);[m
+[31m-        finish();[m
+[31m-      });[m
+[31m-[m
+[31m-      proxyRes.on("error", function(err) {[m
+[31m-        console.error("llama stream proxy response error:", err.message);[m
+[31m-        if (handlers && typeof handlers.onError === "function") {[m
+[31m-          handlers.onError("llama_stream_proxy_response_error");[m
+[31m-        }[m
+[31m-        finish();[m
+[31m-      });[m
+[31m-    });[m
+[31m-[m
+[31m-    req.setTimeout(Math.max(LLAMA_PROXY_TIMEOUT_MS, 180000), function() {[m
+[31m-      req.destroy(new Error("llama proxy stream timeout"));[m
+[31m-    });[m
+[31m-[m
+[31m-    req.on("error", function(err) {[m
+[31m-      console.error("llama stream bridge error:", err.message);[m
+[31m-      if (handlers && typeof handlers.onError === "function") {[m
+[31m-        handlers.onError("llama_stream_bridge_failed");[m
+[31m-      }[m
+[31m-      finish();[m
+[31m-    });[m
+[31m-[m
+[31m-    req.write(body);[m
+[31m-    req.end();[m
+[31m-  });[m
+[31m-}[m
+[31m-[m
+[31m-function writeClientSseHead(res) {[m
+[31m-  if (res.headersSent) return;[m
+[31m-  try {[m
+[31m-    res.writeHead(200, {[m
+[31m-      "Content-Type": "text/event-stream; charset=utf-8",[m
+[31m-      "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",[m
+[31m-      "Pragma": "no-cache",[m
+[31m-      "Expires": "0",[m
+[31m-      "Connection": "keep-alive",[m
+[31m-      "X-Accel-Buffering": "no"[m
+[31m-    });[m
+[31m-    if (res.flushHeaders) res.flushHeaders();[m
+[31m-    if (res.socket) res.socket.setNoDelay(true);[m
+[31m-  } catch (_e) {}[m
+[31m-}[m
+[31m-[m
+[31m-function writeClientSse(res, eventName, payload) {[m
+[31m-  try {[m
+[31m-    if (res.writableEnded) return;[m
+[31m-    writeClientSseHead(res);[m
+[31m-    res.write("event: " + eventName + "\n");[m
+[31m-    res.write("data: " + JSON.stringify(payload || {}) + "\n\n");[m
+[31m-    if (typeof res.flush === "function") res.flush();[m
+[31m-  } catch (_e) {}[m
+[31m-}[m
+[31m-[m
+[31m-var sharedCommentaryStreams = new Map();[m
+[31m-[m
+[31m-function makeCommentaryKey(payload) {[m
+[31m-  payload = payload || {};[m
+[31m-[m
+[31m-  var wantsSingle =[m
+[31m-    payload.single_comment === true ||[m
+[31m-    payload.single_comment === "1" ||[m
+[31m-    payload.single_comment === 1 ||[m
+[31m-    payload.comment_index !== undefined ||[m
+[31m-    payload.index !== undefined;[m
+[31m-[m
+[31m-  var commentIndex = parseInt([m
+[31m-    payload.comment_index !== undefined ? payload.comment_index : payload.index,[m
+[31m-    10[m
+[31m-  );[m
+[31m-[m
+[31m-  if (!Number.isFinite(commentIndex) || commentIndex < 1) {[m
+[31m-    commentIndex = 1;[m
+[31m-  }[m
+[31m-[m
+[31m-  return [[m
+[31m-    String(payload.title || "").trim(),[m
+[31m-    String(payload.artist || "").trim(),[m
+[31m-    String(payload.album || "").trim(),[m
+[31m-    wantsSingle ? "single" : "batch",[m
+[31m-    wantsSingle ? String(commentIndex) : "0"[m
+[31m-  ].join("||");[m
+[31m-}[m
+[31m-[m
+[31m-function broadcastSharedStream(stream, eventName, payload) {[m
+[31m-  stream.lastEventAt = Date.now();[m
+[31m-[m
+[31m-  if (eventName === "start") stream.startPayload = payload || {};[m
+[31m-  if (eventName === "facts") stream.factsPayload = payload || {};[m
+[31m-  if (eventName === "chunk" && payload) {[m
+[31m-    stream.lastChunkPayload = payload;[m
+[31m-    if (typeof payload.full === "string") stream.lastFullText = payload.full;[m
+[31m-    else if (typeof payload.text === "string") stream.lastFullText += payload.text;[m
+[31m-  }[m
+[31m-  if (eventName === "done") {[m
+[31m-    stream.donePayload = payload || {};[m
+[31m-    stream.ended = true;[m
+[31m-  }[m
+[31m-[m
+[31m-  stream.clients.forEach(function(clientRes) {[m
+[31m-    writeClientSse(clientRes, eventName, payload);[m
+[31m-    if (eventName === "done") {[m
+[31m-      try {[m
+[31m-        if (!clientRes.writableEnded) clientRes.end();[m
+[31m-      } catch (_e) {}[m
+[31m-    }[m
+[31m-  });[m
+[31m-[m
+[31m-  if (eventName === "done") {[m
+[31m-    if (stream.cleanupTimer) clearTimeout(stream.cleanupTimer);[m
+[31m-    stream.cleanupTimer = setTimeout(function() {[m
+[31m-      sharedCommentaryStreams.delete(stream.key);[m
+[31m-    }, 15000);[m
+[31m-  }[m
+[31m-}[m
+[31m-[m
+[31m-function attachClientToSharedCommentary(payload, clientRes) {[m
+[31m-  var key = makeCommentaryKey(payload);[m
+[31m-  var stream = sharedCommentaryStreams.get(key);[m
+[31m-[m
+[31m-  if (!stream) {[m
+[31m-    stream = {[m
+[31m-      key: key,[m
+[31m-      payload: payload,[m
+[31m-      clients: new Set(),[m
+[31m-      startPayload: null,[m
+[31m-      factsPayload: null,[m
+[31m-      lastChunkPayload: null,[m
+[31m-      lastFullText: "",[m
+[31m-      donePayload: null,[m
+[31m-      ended: false,[m
+[31m-      cleanupTimer: null,[m
+[31m-      lastEventAt: Date.now()[m
+[31m-    };[m
+[31m-[m
+[31m-    sharedCommentaryStreams.set(key, stream);[m
+[31m-[m
+[31m-    proxyLlamaCommentaryStreamEvents(payload, {[m
+[31m-      onEvent: function(ev, parsed) {[m
+[31m-        broadcastSharedStream(stream, ev, parsed || {});[m
+[31m-      },[m
+[31m-      onError: function(message) {[m
+[31m-        broadcastSharedStream(stream, "done", {[m
+[31m-          ok: false,[m
+[31m-          pending: false,[m
+[31m-          commentary: stream.lastFullText || "",[m
+[31m-          error: message || "llama_stream_bridge_failed"[m
+[31m-        });[m
+[31m-      }[m
+[31m-    }).finally(function() {[m
+[31m-      if (!stream.ended) {[m
+[31m-        broadcastSharedStream(stream, "done", {[m
+[31m-          ok: true,[m
+[31m-          pending: false,[m
+[31m-          commentary: stream.lastFullText || ""[m
+[31m-        });[m
+[31m-      }[m
+[31m-    });[m
+[31m-  }[m
+[31m-[m
+[31m-  if (stream.cleanupTimer) {[m
+[31m-    clearTimeout(stream.cleanupTimer);[m
+[31m-    stream.cleanupTimer = null;[m
+[31m-  }[m
+[31m-[m
+[31m-  stream.clients.add(clientRes);[m
+[31m-  writeClientSseHead(clientRes);[m
+[31m-[m
+[31m-  if (stream.startPayload) writeClientSse(clientRes, "start", stream.startPayload);[m
+[31m-  if (stream.factsPayload) writeClientSse(clientRes, "facts", stream.factsPayload);[m
+[31m-[m
+[31m-  if (stream.lastChunkPayload) {[m
+[31m-    writeClientSse(clientRes, "chunk", {[m
+[31m-      text: stream.lastFullText || stream.lastChunkPayload.full || stream.lastChunkPayload.text || "",[m
+[31m-      full: stream.lastFullText || stream.lastChunkPayload.full || stream.lastChunkPayload.text || ""[m
+[31m-    });[m
+[31m-  }[m
+[31m-[m
+[31m-  if (stream.donePayload) {[m
+[31m-    writeClientSse(clientRes, "done", stream.donePayload);[m
+[31m-    try {[m
+[31m-      if (!clientRes.writableEnded) clientRes.end();[m
+[31m-    } catch (_e) {}[m
+[31m-    return;[m
+[31m-  }[m
+[31m-[m
+[31m-  clientRes.on("close", function() {[m
+[31m-    stream.clients.delete(clientRes);[m
+[31m-    if (!stream.clients.size && stream.ended) {[m
+[31m-      if (stream.cleanupTimer) clearTimeout(stream.cleanupTimer);[m
+[31m-      stream.cleanupTimer = setTimeout(function() {[m
+[31m-        sharedCommentaryStreams.delete(stream.key);[m
+[31m-      }, 3000);[m
+[31m-    }[m
+[31m-  });[m
+[31m-}[m
+[31m-[m
+[31m-function getZoneStateById(zone_id) {[m
+[31m-  var i;[m
+[31m-  for (i = 0; i < zoneStatus.length; i++) {[m
+[31m-    if (zoneStatus[i] && zoneStatus[i].zone_id === zone_id) {[m
+[31m-      return zoneStatus[i];[m
+[31m-    }[m
+[31m-  }[m
+[31m-  return null;[m
+[31m-}[m
+[31m-[m
+[31m-function normalizeBooleanString(value) {[m
+[31m-  if (value === true || value === "true") return "true";[m
+[31m-  if (value === false || value === "false") return "false";[m
+[31m-  return null;[m
+[31m-}[m
+[31m-[m
+[31m-function normalizeLoopValue(value) {[m
+[31m-  if (value == null) return null;[m
+[31m-  value = String(value).toLowerCase();[m
+[31m-  if (value === "disabled" || value === "loop" || value === "loop_one") {[m
+[31m-    return value;[m
+[31m-  }[m
+[31m-  return null;[m
+[31m-}[m
+[31m-[m
+[31m-function normalizeSettingValue(setting, value) {[m
+[31m-  if (setting === "shuffle" || setting === "auto_radio") {[m
+[31m-    return normalizeBooleanString(value);[m
+[31m-  }[m
+[31m-  if (setting === "loop") {[m
+[31m-    return normalizeLoopValue(value);[m
+[31m-  }[m
+[31m-  return null;[m
+[31m-}[m
+[31m-[m
+[31m-function getCurrentSettingValue(zone_id, setting) {[m
+[31m-  var zone = getZoneStateById(zone_id);[m
+[31m-  if (!zone || !zone.settings) return null;[m
+[31m-[m
+[31m-  if (setting === "shuffle" || setting === "auto_radio") {[m
+[31m-    return normalizeBooleanString(zone.settings[setting]);[m
+[31m-  }[m
+[31m-[m
+[31m-  if (setting === "loop") {[m
+[31m-    return normalizeLoopValue(zone.settings.loop);[m
+[31m-  }[m
+[31m-[m
+[31m-  return null;[m
+[31m-}[m
+[31m-[m
+[31m-function ensureZoneSettingsObject(zone_id) {[m
+[31m-  var zone = getZoneStateById(zone_id);[m
+[31m-  if (!zone) return null;[m
+[31m-  if (!zone.settings) zone.settings = {};[m
+[31m-  return zone;[m
+[31m-}[m
+[31m-[m
+[31m-function getSettingsGuard(zone_id) {[m
+[31m-  if (!settingsGuardByZone[zone_id]) {[m
+[31m-    settingsGuardByZone[zone_id] = {[m
+[31m-      inflight: {},[m
+[31m-      lastSentAt: {},[m
+[31m-      lastSentValue: {}[m
+[32m+[m[32m// app.js[m
+[32m+[m
+[32m+[m[32m// ... (rest of the file remains unchanged)[m
+[32m+[m
+[32m+[m[32masync function generateCommentaryForTrack(track) {[m
+[32m+[m[32m  const { title, artist, album } = track;[m
+[32m+[m[32m  const key = aiKeyBase(title, artist, album);[m
+[32m+[m
+[32m+[m[32m  const cached = lruGet(aiCache, key);[m
+[32m+[m[32m  if (cached) {[m
+[32m+[m[32m    return {[m
+[32m+[m[32m      ok: true,[m
+[32m+[m[32m      pending: false,[m
+[32m+[m[32m      commentary: cached.commentary || "",[m
+[32m+[m[32m      commentaries: [cached.commentary || ""],[m
+[32m+[m[32m      track,[m
+[32m+[m[32m      facts: cached.facts || [],[m
+[32m+[m[32m      sources: cached.sources || [],[m
+[32m+[m[32m      ollama_error: null,[m
+[32m+[m[32m      timing: cached.timing || null[m
+     };[m
+   }[m
+[31m-  return settingsGuardByZone[zone_id];[m
+[31m-}[m
+[31m-[m
+[31m-function markSettingSent(zone_id, setting, value) {[m
+[31m-  var guard = getSettingsGuard(zone_id);[m
+[31m-  guard.lastSentAt[setting] = Date.now();[m
+[31m-  guard.lastSentValue[setting] = value;[m
+[31m-}[m
+[31m-[m
+[31m-function wasRecentlySent(zone_id, setting, value) {[m
+[31m-  var guard = getSettingsGuard(zone_id);[m
+[31m-  var lastValue = guard.lastSentValue[setting];[m
+[31m-  var lastAt = guard.lastSentAt[setting] || 0;[m
+[31m-  if (lastValue !== value) return false;[m
+[31m-  return Date.now() - lastAt < CHANGE_SETTING_REPEAT_WINDOW_MS;[m
+[31m-}[m
+[31m-[m
+[31m-function lockSetting(zone_id, setting) {[m
+[31m-  var guard = getSettingsGuard(zone_id);[m
+[31m-  guard.inflight[setting] = true;[m
+[31m-  setTimeout(function() {[m
+[31m-    var guard2 = getSettingsGuard(zone_id);[m
+[31m-    guard2.inflight[setting] = false;[m
+[31m-  }, CHANGE_SETTING_LOCK_MS);[m
+[31m-}[m
+[31m-[m
+[31m-function setCurrentSettingValue(zone_id, setting, value) {[m
+[31m-  var zone = ensureZoneSettingsObject(zone_id);[m
+[31m-  if (!zone) return;[m
+[31m-[m
+[31m-  if (setting === "shuffle" || setting === "auto_radio") {[m
+[31m-    zone.settings[setting] = value === "true";[m
+[31m-  } else if (setting === "loop") {[m
+[31m-    zone.settings.loop = value;[m
+[31m-  }[m
+[31m-}[m
+[31m-[m
+[31m-function emitZoneStatus() {[m
+[31m-  io.emit("zoneStatus", zoneStatus);[m
+[31m-}[m
+[31m-[m
+[31m-function buildSettingsPayload(setting, normalizedValue) {[m
+[31m-  var payload = {};[m
+[31m-  if (setting === "shuffle" || setting === "auto_radio") {[m
+[31m-    payload[setting] = normalizedValue === "true";[m
+[31m-  } else if (setting === "loop") {[m
+[31m-    payload.loop = normalizedValue;[m
+[31m-  }[m
+[31m-  return payload;[m
+[31m-}[m
+[31m-[m
+[31m-// Setup command line options[m
+[31m-var commandLineArgs = require("command-line-args");[m
+[31m-var commandLineUsage = require("command-line-usage");[m
+[31m-[m
+[31m-var optionDefinitions = [[m
+[31m-  {[m
+[31m-    name: "help",[m
+[31m-    alias: "h",[m
+[31m-    type: Boolean,[m
+[31m-    description: "Display this usage guide."[m
+[31m-  },[m
+[31m-  {[m
+[31m-    name: "port",[m
+[31m-    alias: "p",[m
+[31m-    type: Number,[m
+[31m-    description: "Port to listen on."[m
+[31m-  }[m
+[31m-];[m
+[31m-[m
+[31m-var options = commandLineArgs(optionDefinitions);[m
+[31m-[m
+[31m-var usage = commandLineUsage([[m
+[31m-  {[m
+[31m-    header: "Roon Web Controller",[m
+[31m-    content:[m
+[31m-      "A web based controller for the Roon Music Player.\n\nUsage: {bold node app.js <options>}"[m
+[31m-  },[m
+[31m-  {[m
+[31m-    header: "Options",[m
+[31m-    optionList: optionDefinitions[m
+[31m-  },[m
+[31m-  {[m
+[31m-    content:[m
+[31m-      "Project home: {underline https://github.com/pluggemi/roon-web-controller}"[m
+[31m-  }[m
+[31m-]);[m
+[31m-[m
+[31m-if (options.help) {[m
+[31m-  console.log(usage);[m
+[31m-  process.exit();[m
+[31m-}[m
+[31m-[m
+[31m-// Read config file[m
+[31m-var config = require("config");[m
+[31m-[m
+[31m-var configPort = config.get("server.port");[m
+[31m-[m
+[31m-// Determine listen port[m
+[31m-var listenPort;[m
+[31m-if (options.port) {[m
+[31m-  listenPort = options.port;[m
+[31m-} else if (configPort) {[m
+[31m-  listenPort = configPort;[m
+[31m-} else {[m
+[31m-  listenPort = defaultListenPort;[m
+[31m-}[m
+[31m-[m
+[31m-// Setup Express[m
+[31m-var express = require("express");[m
+[31m-var bodyParser = require("body-parser");[m
+[31m-[m
+[31m-var app = express();[m
+[31m-app.use(express.static("public"));[m
+[31m-app.use(bodyParser.json());[m
+[31m-[m
+[31m-app.use(function(req, res, next) {[m
+[31m-  res.header("Access-Control-Allow-Origin", "*");[m
+[31m-  res.header([m
+[31m-    "Access-Control-Allow-Headers",[m
+[31m-    "Origin, X-Requested-With, Content-Type, Accept"[m
+[31m-  );[m
+[31m-  next();[m
+[31m-});[m
+[31m-[m
+[31m-// Setup Socket IO[m
+[31m-var server = http.createServer(app);[m
+[31m-var io = require("socket.io").listen(server);[m
+[31m-[m
+[31m-// ---------- Manejo del error EADDRINUSE ----------[m
+[31m-function startServer(port) {[m
+[31m-  server.listen(port, function() {[m
+[31m-    console.log("Listening on port " + port);[m
+[31m-  });[m
+[31m-[m
+[31m-  server.on("error", function(err) {[m
+[31m-    if (err.code === "EADDRINUSE") {[m
+[31m-      console.log("Port " + port + " is in use. Attempting to free it...");[m
+[31m-      try {[m
+[31m-        execSync("fuser -k " + port + "/tcp", { stdio: "ignore" });[m
+[31m-        console.log("Killed process on port " + port + ". Restarting...");[m
+[31m-        server.listen(port);[m
+[31m-      } catch (e) {[m
+[31m-        console.error([m
+[31m-          "Could not kill process on port " +[m
+[31m-            port +[m
+[31m-            ". Please manually kill it or use -p to specify a different port."[m
+[31m-        );[m
+[31m-        process.exit(1);[m
+[31m-      }[m
+[31m-    } else {[m
+[31m-      throw err;[m
+[31m-    }[m
+[31m-  });[m
+[31m-}[m
+[31m-startServer(listenPort);[m
+[31m-[m
+[31m-// Setup Roon[m
+[31m-var RoonApi = require("node-roon-api");[m
+[31m-var RoonApiImage = require("node-roon-api-image");[m
+[31m-var RoonApiStatus = require("node-roon-api-status");[m
+[31m-var RoonApiTransport = require("node-roon-api-transport");[m
+[31m-var RoonApiBrowse = require("node-roon-api-browse");[m
+[31m-[m
+[31m-var roon = new RoonApi({[m
+[31m-  extension_id: "com.pluggemi.web.controller",[m
+[31m-  display_name: "Web Controller",[m
+[31m-  display_version: "1.2.13",[m
+[31m-  publisher: "Mike Plugge",[m
+[31m-  email: "masked",[m
+[31m-  website: "https://github.com/pluggemi/roon-web-controller",[m
+[31m-[m
+[31m-  core_paired: function(core_) {[m
+[31m-    core = core_;[m
+[31m-[m
+[31m-    pairStatus = true;[m
+[31m-    io.emit("pairStatus", { pairEnabled: pairStatus });[m
+[31m-[m
+[31m-    transport = core_.services.RoonApiTransport;[m
+[31m-[m
+[31m-    transport.subscribe_zones(function(response, data) {[m
+[31m-      var i, x, y, zone_id, display_name, item;[m
+[31m-[m
+[31m-      if (response == "Subscribed") {[m
+[31m-        for (x in data.zones) {[m
+[31m-          zone_id = data.zones[x].zone_id;[m
+[31m-          display_name = data.zones[x].display_name;[m
+[31m-          item = {};[m
+[31m-          item.zone_id = zone_id;[m
+[31m-          item.display_name = display_name;[m
+[31m-[m
+[31m-          zoneList.push(item);[m
+[31m-          zoneStatus.push(data.zones[x]);[m
+[31m-        }[m
+[31m-[m
+[31m-        removeDuplicateList(zoneList, "zone_id");[m
+[31m-        removeDuplicateStatus(zoneStatus, "zone_id");[m
+[31m-      } else if (response == "Changed") {[m
+[31m-        for (i in data) {[m
+[31m-          if (i == "zones_changed" || i == "zones_seek_changed") {[m
+[31m-            for (x in data.zones_changed) {[m
+[31m-              for (y in zoneStatus) {[m
+[31m-                if (zoneStatus[y].zone_id == data.zones_changed[x].zone_id) {[m
+[31m-                  zoneStatus[y] = data.zones_changed[x];[m
+[31m-                }[m
+[31m-              }[m
+[31m-            }[m
+[31m-            io.emit("zoneStatus", zoneStatus);[m
+[31m-          } else if (i == "zones_added") {[m
+[31m-            for (x in data.zones_added) {[m
+[31m-              zone_id = data.zones_added[x].zone_id;[m
+[31m-              display_name = data.zones_added[x].display_name;[m
+[31m-[m
+[31m-              item = {};[m
+[31m-              item.zone_id = zone_id;[m
+[31m-              item.display_name = display_name;[m
+[31m-[m
+[31m-              zoneList.push(item);[m
+[31m-              zoneStatus.push(data.zones_added[x]);[m
+[31m-            }[m
+[31m-[m
+[31m-            removeDuplicateList(zoneList, "zone_id");[m
+[31m-            removeDuplicateStatus(zoneStatus, "zone_id");[m
+[31m-          } else if (i == "zones_removed") {[m
+[31m-            for (x in data.zones_removed) {[m
+[31m-              zoneList = zoneList.filter(function(zone) {[m
+[31m-                return zone.zone_id != data.zones_removed[x];[m
+[31m-              });[m
+[31m-              zoneStatus = zoneStatus.filter(function(zone) {[m
+[31m-                return zone.zone_id != data.zones_removed[x];[m
+[31m-              });[m
+[31m-              delete settingsGuardByZone[data.zones_removed[x]];[m
+[31m-            }[m
+[31m-            removeDuplicateList(zoneList, "zone_id");[m
+[31m-            removeDuplicateStatus(zoneStatus, "zone_id");[m
+[31m-          }[m
+[31m-        }[m
+[31m-      }[m
+[31m-    });[m
+[31m-  },[m
+[31m-[m
+[31m-  core_unpaired: function() {[m
+[31m-    pairStatus = false;[m
+[31m-    io.emit("pairStatus", { pairEnabled: pairStatus });[m
+[31m-  }[m
+[31m-});[m
+[31m-[m
+[31m-var svc_status = new RoonApiStatus(roon);[m
+[31m-[m
+[31m-roon.init_services({[m
+[31m-  required_services: [RoonApiTransport, RoonApiImage, RoonApiBrowse],[m
+[31m-  provided_services: [svc_status][m
+[31m-});[m
+[31m-[m
+[31m-svc_status.set_status("Extension enabled", false);[m
+[31m-[m
+[31m-roon.start_discovery();[m
+[31m-[m
+[31m-// Remove duplicates from zoneList array[m
+[31m-function removeDuplicateList(array, property) {[m
+[31m-  var x;[m
+[31m-  var new_array = [];[m
+[31m-  var lookup = {};[m
+[31m-[m
+[31m-  for (x in array) {[m
+[31m-    lookup[array[x][property]] = array[x];[m
+[31m-  }[m
+[31m-[m
+[31m-  for (x in lookup) {[m
+[31m-    new_array.push(lookup[x]);[m
+[31m-  }[m
+[31m-[m
+[31m-  zoneList = new_array;[m
+[31m-  io.emit("zoneList", zoneList);[m
+[31m-}[m
+[31m-[m
+[31m-// Remove duplicates from zoneStatus array[m
+[31m-function removeDuplicateStatus(array, property) {[m
+[31m-  var x;[m
+[31m-  var new_array = [];[m
+[31m-  var lookup = {};[m
+[31m-[m
+[31m-  for (x in array) {[m
+[31m-    lookup[array[x][property]] = array[x];[m
+[31m-  }[m
+[31m-[m
+[31m-  for (x in lookup) {[m
+[31m-    new_array.push(lookup[x]);[m
+[31m-  }[m
+[31m-[m
+[31m-  zoneStatus = new_array;[m
+[31m-  io.emit("zoneStatus", zoneStatus);[m
+[31m-}[m
+ [m
+[31m-function refresh_browse(zone_id, options, callback) {[m
+[31m-  options = Object.assign([m
+[31m-    {[m
+[31m-      hierarchy: "browse",[m
+[31m-      zone_or_output_id: zone_id[m
+[31m-    },[m
+[31m-    options[m
+[31m-  );[m
+[32m+[m[32m  const t0 = Date.now();[m
+[32m+[m[32m  const ctx = await getFacts({ title, artist, album });[m
+[32m+[m[32m  const facts = ctx.facts || [];[m
+[32m+[m[32m  const sources = ctx.sources || [];[m
+ [m
+[31m-  core.services.RoonApiBrowse.browse(options, function(error, payload) {[m
+[31m-    if (error) {[m
+[31m-      console.log("Roon browse error:", error && (error.message || error));[m
+[31m-      if (payload && typeof payload === "object") {[m
+[31m-        console.log("Roon browse payload keys:", Object.keys(payload).join(", "));[m
+[31m-      } else if (payload !== undefined) {[m
+[31m-        console.log("Roon browse payload type:", typeof payload);[m
+[31m-      }[m
+[31m-      return;[m
+[31m-    }[m
+[31m-[m
+[31m-    if (payload.action == "list") {[m
+[31m-      var listoffset;[m
+[31m-      if (payload.list.display_offset > 0) {[m
+[31m-        listoffset = payload.list.display_offset;[m
+[31m-      } else {[m
+[31m-        listoffset = 0;[m
+[31m-      }[m
+[32m+[m[32m  const commentaries = await generateThreeCommentaries(track, facts);[m
+[32m+[m[32m  const commentary = commentaries[0] || fallbackCommentary(track, 1, facts);[m
+ [m
+[31m-      core.services.RoonApiBrowse.load([m
+[31m-        {[m
+[31m-          hierarchy: "browse",[m
+[31m-          offset: listoffset,[m
+[31m-          set_display_offset: listoffset[m
+[31m-        },[m
+[31m-        function(_error2, payload2) {[m
+[31m-          callback(payload2);[m
+[31m-        }[m
+[31m-      );[m
+[32m+[m[32m  const result = {[m
+[32m+[m[32m    ok: true,[m
+[32m+[m[32m    pending: false,[m
+[32m+[m[32m    commentary,[m
+[32m+[m[32m    commentaries,[m
+[32m+[m[32m    track,[m
+[32m+[m[32m    facts,[m
+[32m+[m[32m    sources,[m
+[32m+[m[32m    ollama_error: null,[m
+[32m+[m[32m    timing: {[m
+[32m+[m[32m      total_ms: Date.now() - t0[m
+     }[m
+[31m-  });[m
+[31m-}[m
+[32m+[m[32m  };[m
+ [m
+[31m-function load_browse(listoffset, callback) {[m
+[31m-  core.services.RoonApiBrowse.load([m
+[31m-    {[m
+[31m-      hierarchy: "browse",[m
+[31m-      offset: listoffset,[m
+[31m-      set_display_offset: listoffset[m
+[31m-    },[m
+[31m-    function(_error, payload) {[m
+[31m-      callback(payload);[m
+[31m-    }[m
+[31m-  );[m
+[32m+[m[32m  lruSet(aiCache, key, result, AI_CACHE_MAX);[m
+[32m+[m[32m  return result;[m
+ }[m
+ [m
+[31m-// ---------------------------- WEB SOCKET --------------[m
+[31m-io.on("connection", function(socket) {[m
+[31m-  socket.emit("pairStatus", { pairEnabled: pairStatus });[m
+[31m-  socket.emit("zoneList", zoneList);[m
+[31m-  socket.emit("zoneStatus", zoneStatus);[m
+[31m-[m
+[31m-  socket.on("getZone", function() {[m
+[31m-    socket.emit("zoneStatus", zoneStatus);[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("changeVolume", function(msg) {[m
+[31m-    if (!transport || !msg) return;[m
+[31m-    transport.change_volume(msg.output_id, "absolute", msg.volume);[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("changeSetting", function(msg) {[m
+[31m-    if (!transport || !msg || !msg.zone_id || !msg.setting) return;[m
+[31m-[m
+[31m-    var zone_id = msg.zone_id;[m
+[31m-    var setting = String(msg.setting);[m
+[31m-    var normalizedValue = normalizeSettingValue(setting, msg.value);[m
+[31m-[m
+[31m-    if (normalizedValue === null) return;[m
+[31m-[m
+[31m-    var currentValue = getCurrentSettingValue(zone_id, setting);[m
+[31m-    var guard = getSettingsGuard(zone_id);[m
+[31m-[m
+[31m-    if (currentValue === normalizedValue) {[m
+[31m-      return;[m
+[31m-    }[m
+[31m-[m
+[31m-    if (wasRecentlySent(zone_id, setting, normalizedValue)) {[m
+[31m-      return;[m
+[31m-    }[m
+[31m-[m
+[31m-    if (guard.inflight[setting]) {[m
+[31m-      return;[m
+[31m-    }[m
+[31m-[m
+[31m-    lockSetting(zone_id, setting);[m
+[31m-    markSettingSent(zone_id, setting, normalizedValue);[m
+[31m-    setCurrentSettingValue(zone_id, setting, normalizedValue);[m
+[31m-    emitZoneStatus();[m
+[31m-[m
+[31m-    transport.change_settings([m
+[31m-      zone_id,[m
+[31m-      buildSettingsPayload(setting, normalizedValue),[m
+[31m-      function(output) {[m
+[31m-        if (output === "Success") {[m
+[31m-          console.log([m
+[31m-            "[changeSetting] applied",[m
+[31m-            zone_id,[m
+[31m-            setting,[m
+[31m-            normalizedValue[m
+[31m-          );[m
+[31m-        } else if (output) {[m
+[31m-          console.log([m
+[31m-            "[changeSetting] callback",[m
+[31m-            zone_id,[m
+[31m-            setting,[m
+[31m-            normalizedValue,[m
+[31m-            output[m
+[31m-          );[m
+[31m-        }[m
+[31m-      }[m
+[31m-    );[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("goPrev", function(msg) {[m
+[31m-    if (!transport) return;[m
+[31m-    transport.control(msg, "previous");[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("goNext", function(msg) {[m
+[31m-    if (!transport) return;[m
+[31m-    transport.control(msg, "next");[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("goPlayPause", function(msg) {[m
+[31m-    if (!transport) return;[m
+[31m-    transport.control(msg, "playpause");[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("goPlay", function(msg) {[m
+[31m-    if (!transport) return;[m
+[31m-    transport.control(msg, "play");[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("goPause", function(msg) {[m
+[31m-    if (!transport) return;[m
+[31m-    transport.control(msg, "pause");[m
+[31m-  });[m
+[31m-[m
+[31m-  socket.on("goStop", function(msg) {[m
+[31m-    if (!transport) return;[m
+[31m-    transport.control(msg, "stop");[m
+[31m-  });[m
+[31m-});[m
+[31m-[m
+[31m-// Web Routes[m
+[31m-app.get("/", function(req, res) {[m
+[31m-  res.sendFile(__dirname + "/public/fullscreen.html");[m
+[31m-});[m
+[31m-[m
+[31m-app.get("/roonapi/getImage", function(req, res) {[m
+[31m-  core.services.RoonApiImage.get_image([m
+[31m-    req.query.image_key,[m
+[31m-    { scale: "fit", width: 1080, height: 1080, format: "image/jpeg" },[m
+[31m-    function(_cb, contentType, body) {[m
+[31m-      res.contentType = contentType;[m
+[31m-      res.writeHead(200, { "Content-Type": "image/jpeg" });[m
+[31m-      res.end(body, "binary");[m
+[31m-    }[m
+[31m-  );[m
+[31m-});[m
+[31m-[m
+[31m-app.get("/roonapi/getImage4k", function(req, res) {[m
+[31m-  core.services.RoonApiImage.get_image([m
+[31m-    req.query.image_key,[m
+[31m-    { scale: "fit", width: 2160, height: 2160, format: "image/jpeg" },[m
+[31m-    function(_cb, contentType, body) {[m
+[31m-      res.contentType = contentType;[m
+[31m-      res.writeHead(200, { "Content-Type": "image/jpeg" });[m
+[31m-      res.end(body, "binary");[m
+[31m-    }[m
+[31m-  );[m
+[31m-});[m
+[31m-[m
+[31m-app.post("/roonapi/goRefreshBrowse", function(req, res) {[m
+[31m-  refresh_browse(req.body.zone_id, req.body.options, function(payload) {[m
+[31m-    res.send({ data: payload });[m
+[31m-  });[m
+[31m-});[m
+[31m-[m
+[31m-app.post("/roonapi/goLoadBrowse", function(req, res) {[m
+[31m-  load_browse(req.body.listoffset, function(payload) {[m
+[31m-    res.send({ data: payload });[m
+[31m-  });[m
+[31m-});[m
+[31m-[m
+[31m-// Llama bridge route[m
+[31m-app.options("/api/llama/commentary", function(req, res) {[m
+[31m-  res.sendStatus(204);[m
+[31m-});[m
+[31m-[m
+[31m-app.options("/api/llama/commentary/stream", function(req, res) {[m
+[31m-  res.sendStatus(204);[m
+[31m-});[m
+[31m-[m
+[31m-app.post("/api/llama/commentary/stream", function(req, res) {[m
+[31m-  var body = req.body || {};[m
+[31m-  attachClientToSharedCommentary({[m
+[31m-    title: body.title || "",[m
+[31m-    artist: body.artist || "",[m
+[31m-    album: body.album || "",[m
+[31m-    single_comment: body.single_comment,[m
+[31m-    comment_index: body.comment_index,[m
+[31m-    index: body.index[m
+[31m-  }, res);[m
+[31m-});[m
+[31m-[m
+[31m-app.post("/api/llama/commentary", async function(req, res) {[m
+[31m-  try {[m
+[31m-    var body = req.body || {};[m
+[31m-    var data = await proxyLlamaCommentary({[m
+[31m-      title: body.title || "",[m
+[31m-      artist: body.artist || "",[m
+[31m-      album: body.album || "",[m
+[31m-      single_comment: body.single_comment,[m
+[31m-      comment_index: body.comment_index,[m
+[31m-      index: body.index[m
+[31m-    });[m
+[31m-[m
+[31m-    if (!data || typeof data !== "object") {[m
+[31m-      return res.status(502).json({[m
+[31m-        ok: false,[m
+[31m-        error: "invalid_proxy_response"[m
+[31m-      });[m
+[31m-    }[m
+[31m-[m
+[31m-    res.json(data);[m
+[31m-  } catch (err) {[m
+[31m-    console.error("llama bridge error:", err.message);[m
+[31m-    res.status(500).json({[m
+[31m-      ok: false,[m
+[31m-      error: "llama_bridge_failed"[m
+[31m-    });[m
+[31m-  }[m
+[31m-});[m
+[31m-[m
+[31m-app.use([m
+[31m-  "/jquery/jquery.min.js",[m
+[31m-  express.static(__dirname + "/node_modules/jquery/dist/jquery.min.js")[m
+[31m-);[m
+[31m-[m
+[31m-app.use([m
+[31m-  "/js-cookie/js.cookie.js",[m
+[31m-  express.static(__dirname + "/node_modules/js-cookie/src/js.cookie.js")[m
+[31m-);[m
+[32m+[m[32m// ... (rest of the file remains unchanged)[m

@@ -1,0 +1,1201 @@
+(function () {
+  "use strict";
+
+  try {
+    if (!document.getElementById("llama-commentary-zindex-fix")) {
+      var zfix = document.createElement("style");
+      zfix.id = "llama-commentary-zindex-fix";
+      zfix.textContent = `
+        #llama-commentary-panel,
+        [data-llama-commentary-root="1"],
+        [data-llama-commentary-ui="1"] {
+          z-index: 20 !important;
+        }
+
+        .v-menu__content,
+        .menuable__content__active,
+        .v-dialog__content,
+        .v-dialog,
+        .v-overlay,
+        .v-overlay__content,
+        .v-application--wrap > .v-menu__content,
+        .modal,
+        .dialog,
+        .popover,
+        .popup,
+        .dropdown,
+        .dropdown-menu,
+        [role="dialog"],
+        [role="menu"],
+        [role="listbox"],
+        [aria-modal="true"] {
+          z-index: 2147483646 !important;
+        }
+      `;
+      document.head.appendChild(zfix);
+    }
+  } catch (_e) {}
+
+
+  let currentKey = "";
+  let displayedKey = "";
+  let currentTrack = null;
+  let loading = false;
+  let pendingTrack = null;
+  let socket = null;
+  let pollTimer = null;
+  let domObserver = null;
+  let lastDomTrackKey = "";
+
+  let panel = null;
+  let launcher = null;
+  let contentEl = null;
+  let statusEl = null;
+  let zoneEl = null;
+  let metaEl = null;
+  let bodyEl = null;
+  let badgeEl = null;
+  let refreshBtn = null;
+  let copyBtn = null;
+  let collapseBtn = null;
+  let closeBtn = null;
+
+  let activeCoverContainer = null;
+  let activeCoverMedia = null;
+  let activeCoverMediaPrevVisibility = "";
+  let activeCoverContainerPrevPosition = "";
+  let activeCoverContainerPrevBorderRadius = "";
+  let activePanelPrevBorderRadius = "";
+
+  let lastCommentary = "";
+  let isCollapsed = localStorage.getItem("llamaCommentaryCollapsed") === "1";
+  let isClosed = localStorage.getItem("llamaCommentaryClosed") === "1";
+
+  function clean(s) {
+    return (s || "").replace(/\s+/g, " ").trim();
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
+
+  function escapeHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function isMobileLayout() {
+    return window.innerWidth <= 900 || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+  }
+
+  function trackKey(track) {
+    if (!track) return "";
+    return [
+      track.zoneId || "",
+      track.title || "",
+      track.artist || "",
+      track.album || ""
+    ].join("|");
+  }
+
+  function setButtonDisabled(btn, disabled) {
+    if (!btn) return;
+    btn.disabled = !!disabled;
+    btn.style.opacity = disabled ? "0.45" : "1";
+    btn.style.cursor = disabled ? "default" : "pointer";
+    btn.style.pointerEvents = disabled ? "none" : "auto";
+  }
+
+  function createButton(label, title) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.title = title;
+    btn.style.background = "rgba(255,255,255,0.08)";
+    btn.style.color = "#fff";
+    btn.style.border = "1px solid rgba(255,255,255,0.10)";
+    btn.style.borderRadius = "12px";
+    btn.style.padding = "8px 10px";
+    btn.style.cursor = "pointer";
+    btn.style.fontSize = "16px";
+    btn.style.lineHeight = "1";
+    btn.style.minWidth = "40px";
+    btn.style.minHeight = "40px";
+    btn.style.position = "relative";
+    btn.style.pointerEvents = "auto";
+    btn.style.touchAction = "manipulation";
+    btn.style.webkitTapHighlightColor = "transparent";
+    btn.style.webkitTouchCallout = "none";
+    btn.style.userSelect = "none";
+    btn.style.webkitUserSelect = "none";
+    btn.style.transition = "background .15s ease, border-color .15s ease, transform .08s ease";
+
+    btn.addEventListener("mouseenter", function () {
+      btn.style.background = "rgba(255,255,255,0.13)";
+      btn.style.borderColor = "rgba(255,255,255,0.18)";
+    });
+    btn.addEventListener("mouseleave", function () {
+      btn.style.background = "rgba(255,255,255,0.08)";
+      btn.style.borderColor = "rgba(255,255,255,0.10)";
+      btn.style.transform = "scale(1)";
+    });
+    btn.addEventListener("mousedown", function () {
+      btn.style.transform = "scale(0.98)";
+    });
+    btn.addEventListener("mouseup", function () {
+      btn.style.transform = "scale(1)";
+    });
+
+    return btn;
+  }
+
+  function bindPress(el, handler) {
+    if (!el) return;
+
+    var lastFire = 0;
+
+    function wrapped(ev) {
+      if (ev) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+      }
+
+      var now = Date.now();
+      if (now - lastFire < 300) return false;
+      lastFire = now;
+
+      handler();
+      return false;
+    }
+
+    if (window.PointerEvent) {
+      el.addEventListener("pointerup", wrapped, { passive: false });
+    } else {
+      el.addEventListener("touchend", wrapped, { passive: false });
+      el.addEventListener("click", wrapped, { passive: false });
+    }
+  }
+
+  function applyResponsiveTypography() {
+    if (!panel) return;
+
+    var mobile = isMobileLayout();
+
+    if (zoneEl) {
+      zoneEl.style.fontSize = mobile ? "15px" : "14px";
+    }
+
+    if (statusEl) {
+      statusEl.style.fontSize = mobile ? "13px" : "12px";
+    }
+
+    if (metaEl) {
+      metaEl.style.fontSize = mobile ? "16px" : "14px";
+      metaEl.style.lineHeight = mobile ? "1.6" : "1.5";
+      metaEl.style.padding = mobile ? "12px 13px" : "10px 12px";
+    }
+
+    if (bodyEl) {
+      bodyEl.style.fontSize = mobile ? "18px" : "15px";
+      bodyEl.style.lineHeight = mobile ? "1.8" : "1.7";
+    }
+
+    var btns = [refreshBtn, copyBtn, collapseBtn, closeBtn];
+    for (var i = 0; i < btns.length; i++) {
+      var btn = btns[i];
+      if (!btn) continue;
+      btn.style.fontSize = mobile ? "17px" : "16px";
+      btn.style.minWidth = mobile ? "42px" : "40px";
+      btn.style.minHeight = mobile ? "42px" : "40px";
+      btn.style.padding = mobile ? "9px 11px" : "8px 10px";
+    }
+
+    if (contentEl) {
+      contentEl.style.padding = mobile ? "16px 15px 18px" : "14px 14px 16px";
+    }
+
+    if (launcher) {
+      launcher.style.fontSize = mobile ? "15px" : "16px";
+      launcher.style.fontWeight = "700";
+    }
+  }
+
+  function ensureLauncher() {
+    if (launcher && document.body.contains(launcher)) return launcher;
+
+    launcher = document.createElement("button");
+    launcher.type = "button";
+    launcher.textContent = "IA";
+    launcher.title = "Abrir comentario IA";
+    launcher.style.position = "fixed";
+    launcher.style.right = "14px";
+    launcher.style.bottom = "14px";
+    launcher.style.zIndex = "2147483647";
+    launcher.style.width = "56px";
+    launcher.style.height = "56px";
+    launcher.style.borderRadius = "999px";
+    launcher.style.border = "1px solid rgba(255,255,255,0.14)";
+    launcher.style.background = "linear-gradient(180deg, rgba(32,32,36,0.96), rgba(16,16,18,0.98))";
+    launcher.style.backdropFilter = "blur(10px)";
+    launcher.style.webkitBackdropFilter = "blur(10px)";
+    launcher.style.color = "#fff";
+    launcher.style.fontSize = "16px";
+    launcher.style.fontWeight = "700";
+    launcher.style.boxShadow = "0 8px 24px rgba(0,0,0,0.35)";
+    launcher.style.display = isClosed ? "block" : "none";
+    launcher.style.pointerEvents = "auto";
+    launcher.style.touchAction = "manipulation";
+
+    bindPress(launcher, function () {
+      isClosed = false;
+      localStorage.setItem("llamaCommentaryClosed", "0");
+      if (panel) panel.style.display = "flex";
+      launcher.style.display = "none";
+      positionPanel();
+    });
+
+    document.body.appendChild(launcher);
+    applyResponsiveTypography();
+    return launcher;
+  }
+
+  function findBestCoverContainer() {
+    if (isMobileLayout()) return null;
+
+    var selectors = [
+      "#containerCoverImage",
+      "#containerCoverImage .itemImage",
+      "#containerMusicInfo",
+      ".itemImage",
+      ".now-playing__art",
+      ".now-playing-art",
+      ".nowplaying-art",
+      ".album-art",
+      ".cover-art",
+      ".artwork",
+      ".media-art",
+      ".fp-now-playing__art",
+      ".playback-view__art",
+      ".playback-art"
+    ];
+
+    for (var i = 0; i < selectors.length; i++) {
+      var el = document.querySelector(selectors[i]);
+      if (!el || !el.getBoundingClientRect) continue;
+
+      var rect = el.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 120) continue;
+
+      if (el.id === "containerCoverImage") return el;
+      if (el.closest && el.closest("#containerCoverImage")) return el.closest("#containerCoverImage");
+      if (el.parentElement && el.parentElement.id === "containerCoverImage") return el.parentElement;
+      return el;
+    }
+
+    var fallback = document.getElementById("containerCoverImage");
+    if (fallback) return fallback;
+
+    return null;
+  }
+
+  function syncPanelRadiusFromCover(container) {
+    if (!panel || !container) return;
+
+    var radius = "";
+    var source = container.querySelector(".itemImage, img") || container;
+
+    try {
+      var cs = window.getComputedStyle(source);
+      radius = cs.borderRadius || "";
+    } catch (_e) {
+      radius = "";
+    }
+
+    if (!radius || radius === "0px" || radius === "0px 0px 0px 0px") {
+      radius = "10px";
+    }
+
+    panel.style.borderRadius = radius;
+    panel.style.overflow = "hidden";
+  }
+
+  function restoreCoverMedia() {
+    if (activeCoverMedia && activeCoverMedia.style) {
+      activeCoverMedia.style.visibility = activeCoverMediaPrevVisibility;
+    }
+
+    if (activeCoverContainer && activeCoverContainer.style) {
+      activeCoverContainer.style.position = activeCoverContainerPrevPosition;
+      activeCoverContainer.style.borderRadius = activeCoverContainerPrevBorderRadius;
+    }
+
+    if (panel && activePanelPrevBorderRadius) {
+      panel.style.borderRadius = activePanelPrevBorderRadius;
+    }
+
+    activeCoverContainer = null;
+    activeCoverMedia = null;
+    activeCoverMediaPrevVisibility = "";
+    activeCoverContainerPrevPosition = "";
+    activeCoverContainerPrevBorderRadius = "";
+    activePanelPrevBorderRadius = "";
+  }
+
+  function mountIntoCover(container) {
+    if (!panel || !container) return false;
+
+    var rect = container.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 120) return false;
+
+    if (activeCoverContainer !== container) {
+      restoreCoverMedia();
+    }
+
+    if (panel.parentNode !== container) {
+      try {
+        container.appendChild(panel);
+      } catch (_e) {
+        return false;
+      }
+    }
+
+    if (activeCoverContainer !== container) {
+      activePanelPrevBorderRadius = panel.style.borderRadius || "";
+      activeCoverContainerPrevBorderRadius = container.style.borderRadius || "";
+    }
+
+    if (!container.style.position || container.style.position === "static") {
+      activeCoverContainerPrevPosition = container.style.position || "";
+      container.style.position = "relative";
+    } else if (activeCoverContainer !== container) {
+      activeCoverContainerPrevPosition = container.style.position || "";
+    }
+
+    var image = container.querySelector(".itemImage, img");
+    if (image && activeCoverMedia !== image) {
+      activeCoverMediaPrevVisibility = image.style.visibility || "";
+      image.style.visibility = "hidden";
+      activeCoverMedia = image;
+    }
+
+    syncPanelRadiusFromCover(container);
+    activeCoverContainer = container;
+
+    panel.style.position = "absolute";
+    panel.style.inset = "0";
+    panel.style.left = "0";
+    panel.style.top = "0";
+    panel.style.right = "0";
+    panel.style.bottom = "0";
+    panel.style.width = "100%";
+    panel.style.height = "100%";
+    panel.style.maxWidth = "none";
+    panel.style.maxHeight = "none";
+    panel.style.margin = "0";
+    panel.style.boxShadow = "none";
+    panel.style.display = isClosed ? "none" : "flex";
+    panel.style.flexDirection = "column";
+    panel.style.zIndex = "20";
+
+    if (contentEl) {
+      contentEl.style.flex = "1 1 auto";
+      contentEl.style.minHeight = "0";
+      contentEl.style.maxHeight = "none";
+      contentEl.style.overflowY = "auto";
+    }
+
+    applyResponsiveTypography();
+    return true;
+  }
+
+  function mountFloating() {
+    if (!panel) return;
+
+    restoreCoverMedia();
+
+    if (panel.parentNode !== document.body) {
+      document.body.appendChild(panel);
+    }
+
+    if (isMobileLayout()) {
+      panel.style.position = "fixed";
+      panel.style.right = "8px";
+      panel.style.left = "8px";
+      panel.style.bottom = "8px";
+      panel.style.top = "auto";
+      panel.style.width = "auto";
+      panel.style.height = "auto";
+      panel.style.maxWidth = "none";
+      panel.style.maxHeight = "38vh";
+      panel.style.margin = "0";
+      panel.style.borderRadius = "14px";
+      panel.style.boxShadow = "0 10px 24px rgba(0,0,0,0.32)";
+      panel.style.display = isClosed ? "none" : "flex";
+      panel.style.flexDirection = "column";
+      panel.style.zIndex = "9999";
+
+      if (contentEl) {
+        contentEl.style.flex = "";
+        contentEl.style.minHeight = "";
+        contentEl.style.maxHeight = "calc(38vh - 68px)";
+        contentEl.style.overflowY = "auto";
+      }
+
+      if (launcher) {
+        launcher.style.right = "10px";
+        launcher.style.bottom = "10px";
+        launcher.style.width = "50px";
+        launcher.style.height = "50px";
+        launcher.style.fontSize = "15px";
+      }
+
+      applyResponsiveTypography();
+      return;
+    }
+
+    panel.style.position = "fixed";
+    panel.style.right = "14px";
+    panel.style.left = "auto";
+    panel.style.bottom = "14px";
+    panel.style.top = "auto";
+    panel.style.width = "min(92vw, 420px)";
+    panel.style.height = "auto";
+    panel.style.maxWidth = "420px";
+    panel.style.maxHeight = "62vh";
+    panel.style.margin = "0";
+    panel.style.borderRadius = "16px";
+    panel.style.boxShadow = "0 14px 34px rgba(0,0,0,0.38)";
+    panel.style.display = isClosed ? "none" : "flex";
+    panel.style.flexDirection = "column";
+    panel.style.zIndex = "2147483647";
+
+    if (contentEl) {
+      contentEl.style.flex = "";
+      contentEl.style.minHeight = "";
+      contentEl.style.maxHeight = "calc(62vh - 68px)";
+      contentEl.style.overflowY = "auto";
+    }
+
+    if (launcher) {
+      launcher.style.right = "14px";
+      launcher.style.bottom = "14px";
+      launcher.style.width = "56px";
+      launcher.style.height = "56px";
+      launcher.style.fontSize = "16px";
+    }
+
+    applyResponsiveTypography();
+  }
+
+  function positionPanel() {
+    if (!panel) return;
+
+    var cover = findBestCoverContainer();
+
+    if (!isClosed && cover && mountIntoCover(cover)) {
+      if (launcher) launcher.style.display = "none";
+      applyResponsiveTypography();
+      return;
+    }
+
+    mountFloating();
+    if (launcher) launcher.style.display = isClosed ? "block" : "none";
+    applyResponsiveTypography();
+  }
+
+  function ensurePanel() {
+    if (panel && document.body.contains(panel)) {
+      ensureLauncher();
+      positionPanel();
+      applyResponsiveTypography();
+      return panel;
+    }
+
+    panel = document.createElement("div");
+    panel.id = "llama-commentary-panel";
+    panel.style.zIndex = "2147483647";
+    panel.style.border = "1px solid rgba(255,255,255,0.10)";
+    panel.style.background = "linear-gradient(180deg, rgba(20,24,32,0.88), rgba(10,12,18,0.94))";
+    panel.style.backdropFilter = "blur(14px)";
+    panel.style.webkitBackdropFilter = "blur(14px)";
+    panel.style.color = "#f8fafc";
+    panel.style.fontFamily = "Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+    panel.style.overflow = "hidden";
+    panel.style.pointerEvents = "auto";
+    panel.style.touchAction = "manipulation";
+    panel.style.borderRadius = "16px";
+    panel.style.boxShadow = "0 12px 32px rgba(0,0,0,0.32)";
+
+    var header = document.createElement("div");
+    header.style.padding = "12px 14px";
+    header.style.borderBottom = "1px solid rgba(255,255,255,0.07)";
+    header.style.display = "flex";
+    header.style.justifyContent = "space-between";
+    header.style.alignItems = "center";
+    header.style.gap = "10px";
+    header.style.flex = "0 0 auto";
+    header.style.background = "rgba(255,255,255,0.03)";
+
+    var left = document.createElement("div");
+    left.style.minWidth = "0";
+    left.style.flex = "1";
+
+    var title = document.createElement("div");
+    title.textContent = "Comentario IA";
+    title.style.fontSize = "13px";
+    title.style.textTransform = "uppercase";
+    title.style.letterSpacing = ".08em";
+    title.style.opacity = ".78";
+    title.style.fontWeight = "700";
+    title.style.marginBottom = "4px";
+
+    zoneEl = document.createElement("div");
+    zoneEl.style.fontSize = "14px";
+    zoneEl.style.opacity = ".82";
+    zoneEl.style.whiteSpace = "nowrap";
+    zoneEl.style.overflow = "hidden";
+    zoneEl.style.textOverflow = "ellipsis";
+
+    left.appendChild(title);
+    left.appendChild(zoneEl);
+
+    var right = document.createElement("div");
+    right.style.display = "flex";
+    right.style.alignItems = "center";
+    right.style.gap = "6px";
+    right.style.flex = "0 0 auto";
+
+    statusEl = document.createElement("div");
+    statusEl.style.fontSize = "12px";
+    statusEl.style.opacity = ".62";
+    statusEl.style.padding = "0 4px";
+    statusEl.textContent = "Inicializando";
+
+    refreshBtn = createButton("↻", "Refrescar comentario");
+    copyBtn = createButton("⧉", "Copiar comentario");
+    collapseBtn = createButton(isCollapsed ? "+" : "−", "Mostrar/ocultar");
+    closeBtn = createButton("✕", "Cerrar");
+
+    right.appendChild(statusEl);
+    right.appendChild(refreshBtn);
+    right.appendChild(copyBtn);
+    right.appendChild(collapseBtn);
+    right.appendChild(closeBtn);
+
+    header.appendChild(left);
+    header.appendChild(right);
+
+    contentEl = document.createElement("div");
+    contentEl.id = "llama-commentary-content";
+    contentEl.style.padding = "14px 14px 16px";
+    contentEl.style.display = isCollapsed ? "none" : "block";
+    contentEl.style.overflowY = "auto";
+
+    metaEl = document.createElement("div");
+    metaEl.style.fontSize = "14px";
+    metaEl.style.lineHeight = "1.5";
+    metaEl.style.opacity = ".92";
+    metaEl.style.marginBottom = "10px";
+    metaEl.style.padding = "10px 12px";
+    metaEl.style.borderRadius = "12px";
+    metaEl.style.background = "rgba(255,255,255,0.05)";
+    metaEl.style.border = "1px solid rgba(255,255,255,0.06)";
+
+    badgeEl = document.createElement("div");
+    badgeEl.style.display = "none";
+    badgeEl.style.marginBottom = "10px";
+
+    bodyEl = document.createElement("div");
+    bodyEl.style.fontSize = "15px";
+    bodyEl.style.lineHeight = "1.7";
+    bodyEl.style.color = "rgba(248,250,252,0.96)";
+    bodyEl.style.textWrap = "pretty";
+    bodyEl.textContent = "Esperando información de reproducción...";
+
+    contentEl.appendChild(metaEl);
+    contentEl.appendChild(badgeEl);
+    contentEl.appendChild(bodyEl);
+
+    panel.appendChild(header);
+    panel.appendChild(contentEl);
+    document.body.appendChild(panel);
+
+    ensureLauncher();
+    positionPanel();
+
+    bindPress(refreshBtn, function () {
+      if (!currentTrack) {
+        setStatus("Sin pista");
+        return;
+      }
+
+      if (loading) {
+        pendingTrack = currentTrack;
+        setStatus("En cola");
+        return;
+      }
+
+      currentKey = "";
+      pendingTrack = null;
+      showTrackLoading(currentTrack);
+      requestCommentary(currentTrack, true);
+    });
+
+    bindPress(copyBtn, function () {
+      if (!lastCommentary) {
+        setStatus("Nada que copiar");
+        return;
+      }
+      copyCurrentCommentary();
+    });
+
+    bindPress(collapseBtn, function () {
+      toggleCollapsed();
+      positionPanel();
+    });
+
+    bindPress(closeBtn, function () {
+      isClosed = true;
+      localStorage.setItem("llamaCommentaryClosed", "1");
+      panel.style.display = "none";
+      if (launcher) launcher.style.display = "block";
+    });
+
+    renderCollapsed();
+    applyResponsiveTypography();
+    return panel;
+  }
+
+  async function copyCurrentCommentary() {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(lastCommentary);
+      } else {
+        fallbackCopyText(lastCommentary);
+      }
+
+      setStatus("Copiado");
+      setTimeout(function () {
+        if (!loading) setStatus("Listo");
+      }, 1200);
+    } catch (_e) {
+      try {
+        fallbackCopyText(lastCommentary);
+        setStatus("Copiado");
+        setTimeout(function () {
+          if (!loading) setStatus("Listo");
+        }, 1200);
+      } catch (_e2) {
+        setStatus("No se pudo copiar");
+      }
+    }
+  }
+
+  function fallbackCopyText(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    var ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    if (!ok) throw new Error("copy failed");
+  }
+
+  function renderCollapsed() {
+    if (!contentEl || !collapseBtn) return;
+
+    if (isCollapsed) {
+      contentEl.style.display = "none";
+      collapseBtn.textContent = "+";
+      collapseBtn.title = "Mostrar";
+    } else {
+      contentEl.style.display = "block";
+      collapseBtn.textContent = "−";
+      collapseBtn.title = "Ocultar";
+    }
+  }
+
+  function toggleCollapsed() {
+    isCollapsed = !isCollapsed;
+    localStorage.setItem("llamaCommentaryCollapsed", isCollapsed ? "1" : "0");
+    renderCollapsed();
+  }
+
+  function setStatus(txt) {
+    ensurePanel();
+    if (statusEl) statusEl.textContent = txt;
+  }
+
+  function setZone(track) {
+    ensurePanel();
+    if (!zoneEl) return;
+    zoneEl.textContent = track && track.zoneName ? ("Zona: " + track.zoneName) : "Zona: automática";
+  }
+
+  function setMeta(track) {
+    ensurePanel();
+
+    if (!track) {
+      metaEl.textContent = "";
+      return;
+    }
+
+    metaEl.innerHTML =
+      '<div style="font-weight:700; font-size:14px; margin-bottom:4px;">' + escapeHtml(track.title || "Sin pista") + "</div>" +
+      '<div style="opacity:.92;">' + escapeHtml(track.artist || "Sin artista") + "</div>" +
+      '<div style="opacity:.64; margin-top:2px;">' + escapeHtml(track.album || "Sin álbum") + "</div>";
+  }
+
+  function setBadge(cached) {
+    ensurePanel();
+    if (!badgeEl) return;
+
+    if (!cached) {
+      badgeEl.style.display = "none";
+      badgeEl.innerHTML = "";
+      return;
+    }
+
+    badgeEl.style.display = "block";
+    badgeEl.innerHTML =
+      '<span style="display:inline-block;font-size:11px;padding:5px 9px;border-radius:999px;background:rgba(96,165,250,.14);color:#bfdbfe;border:1px solid rgba(96,165,250,.16);">desde caché</span>';
+  }
+
+  function setText(txt) {
+    ensurePanel();
+    if (bodyEl) bodyEl.textContent = txt;
+  }
+
+  function updateButtons() {
+    setButtonDisabled(refreshBtn, !currentTrack);
+    setButtonDisabled(copyBtn, !lastCommentary);
+    setButtonDisabled(collapseBtn, false);
+    setButtonDisabled(closeBtn, false);
+  }
+
+  function showTrackLoading(track) {
+    displayedKey = trackKey(track);
+    currentTrack = track;
+    setZone(track);
+    setMeta(track);
+    setBadge(false);
+    setStatus("Analizando");
+    setText("Analizando la pista...");
+    updateButtons();
+  }
+
+  function showTrackInfo(track) {
+    displayedKey = trackKey(track);
+    currentTrack = track;
+    setZone(track);
+    setMeta(track);
+    updateButtons();
+  }
+
+  function normalizeTrackText(s) {
+    return clean(s).toLowerCase();
+  }
+
+  function getVisibleTrackFromDom() {
+    var selectors = [
+      ".now-playing__info .text_bold",
+      ".now-playing__meta .text_bold",
+      ".playback-view .text_bold",
+      "#containerMusicInfo .text_bold",
+      ".text_bold",
+      ".title",
+      ".track-title",
+      ".song-title",
+      ".np-title",
+      ".now-playing-title",
+      ".nowplaying-title"
+    ];
+
+    var title = "";
+    var titleEl = null;
+
+    for (var i = 0; i < selectors.length; i++) {
+      var el = document.querySelector(selectors[i]);
+      if (el) {
+        var txt = clean(el.textContent || "");
+        if (txt) {
+          title = txt;
+          titleEl = el;
+          break;
+        }
+      }
+    }
+
+    var artist = "";
+    var album = "";
+
+    if (titleEl && titleEl.parentElement) {
+      var children = Array.prototype.slice.call(titleEl.parentElement.children)
+        .map(function (n) { return clean(n.textContent || ""); })
+        .filter(Boolean);
+
+      if (children.length >= 2) artist = children[1] || "";
+      if (children.length >= 3) album = children[2] || "";
+    }
+
+    return { title: title, artist: artist, album: album };
+  }
+
+  function matchZoneToVisibleTrack(zoneStatus, visible) {
+    if (!Array.isArray(zoneStatus) || !zoneStatus.length) return null;
+
+    var vTitle = normalizeTrackText(visible.title || "");
+    var vArtist = normalizeTrackText(visible.artist || "");
+    var vAlbum = normalizeTrackText(visible.album || "");
+
+    if (!vTitle && !vArtist && !vAlbum) return null;
+
+    var best = null;
+    var bestScore = -1;
+
+    for (var i = 0; i < zoneStatus.length; i++) {
+      var zone = zoneStatus[i];
+      if (!zone || !zone.now_playing || !zone.now_playing.three_line) continue;
+
+      var three = zone.now_playing.three_line;
+      var zTitle = normalizeTrackText(three.line1 || "");
+      var zArtist = normalizeTrackText(three.line2 || "");
+      var zAlbum = normalizeTrackText(three.line3 || "");
+      var score = 0;
+
+      if (vTitle && zTitle && vTitle === zTitle) score += 5;
+      if (vArtist && zArtist && vArtist === zArtist) score += 3;
+      if (vAlbum && zAlbum && vAlbum === zAlbum) score += 2;
+
+      if (vTitle && zTitle && zTitle.indexOf(vTitle) !== -1) score += 1;
+      if (vTitle && zTitle && vTitle.indexOf(zTitle) !== -1) score += 1;
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = zone;
+      }
+    }
+
+    return bestScore > 0 ? best : null;
+  }
+
+  function getPlayingTrack(zoneStatus) {
+    if (!Array.isArray(zoneStatus) || !zoneStatus.length) return null;
+
+    var visible = getVisibleTrackFromDom();
+    var matchedZone = matchZoneToVisibleTrack(zoneStatus, visible);
+
+    if (matchedZone && matchedZone.now_playing && matchedZone.now_playing.three_line) {
+      var m = matchedZone.now_playing.three_line;
+      var mt = clean(m.line1 || "");
+      var ma = clean(m.line2 || "");
+      var mal = clean(m.line3 || "");
+
+      if (mt || ma || mal) {
+        return {
+          zoneId: matchedZone.zone_id || "",
+          zoneName: clean(matchedZone.display_name || ""),
+          title: mt,
+          artist: ma,
+          album: mal
+        };
+      }
+    }
+
+    for (var i = 0; i < zoneStatus.length; i++) {
+      var zone = zoneStatus[i];
+      if (!zone || !zone.now_playing || !zone.now_playing.three_line) continue;
+
+      var three = zone.now_playing.three_line;
+      var title = clean(three.line1 || "");
+      var artist = clean(three.line2 || "");
+      var album = clean(three.line3 || "");
+
+      if (!title && !artist && !album) continue;
+      if (title.toLowerCase() === "now playing") continue;
+      if (title.toLowerCase() === "nothing playing") continue;
+
+      return {
+        zoneId: zone.zone_id || "",
+        zoneName: clean(zone.display_name || ""),
+        title: title,
+        artist: artist,
+        album: album
+      };
+    }
+
+    return null;
+  }
+
+  async function fetchCommentary(track) {
+    var res = await fetch("/api/llama/commentary", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: track.title || "",
+        artist: track.artist || "",
+        album: track.album || ""
+      })
+    });
+
+    return res.json();
+  }
+
+  async function requestCommentary(track, force) {
+    var key = trackKey(track);
+
+    if (!track.title && !track.artist && !track.album) {
+      currentKey = "";
+      displayedKey = "";
+      currentTrack = null;
+      lastCommentary = "";
+      setZone(track);
+      setMeta(null);
+      setBadge(false);
+      setStatus("Sin reproducción");
+      setText("Activa la extensión y reproduce una pista.");
+      updateButtons();
+      return;
+    }
+
+    if (loading) {
+      if (key !== currentKey) {
+        pendingTrack = track;
+        showTrackLoading(track);
+      } else {
+        showTrackInfo(track);
+      }
+      return;
+    }
+
+    if (!force && key === currentKey) {
+      showTrackInfo(track);
+      return;
+    }
+
+    if (!track.title && !track.artist && !track.album) return;
+
+    currentKey = key;
+    loading = true;
+    pendingTrack = null;
+
+    showTrackLoading(track);
+    setButtonDisabled(refreshBtn, true);
+    setButtonDisabled(copyBtn, true);
+
+    try {
+      var data = await fetchCommentary(track);
+
+      if (!(data && data.ok === true && data.commentary)) {
+        setStatus("Reintentando");
+        await sleep(800);
+        data = await fetchCommentary(track);
+      }
+
+      if (data && data.ok === true && data.commentary && currentKey === key) {
+        showTrackInfo(track);
+        setStatus(data.cached ? "Listo · caché" : "Listo");
+        setBadge(!!data.cached);
+        setText(data.commentary);
+        lastCommentary = data.commentary;
+      } else if (currentKey === key) {
+        showTrackInfo(track);
+        setStatus("Sin respuesta");
+        setBadge(false);
+        setText("Comentario no disponible en este momento.");
+        lastCommentary = "";
+        currentKey = "";
+      }
+    } catch (_e) {
+      if (currentKey === key) {
+        showTrackInfo(track);
+        setStatus("Error");
+        setBadge(false);
+        setText("Comentario no disponible en este momento.");
+        lastCommentary = "";
+        currentKey = "";
+      }
+    } finally {
+      loading = false;
+      updateButtons();
+
+      if (pendingTrack) {
+        var next = pendingTrack;
+        pendingTrack = null;
+        if (trackKey(next) !== key) {
+          requestCommentary(next, false);
+        }
+      }
+    }
+  }
+
+  function handleZoneStatus(zones) {
+    var track = getPlayingTrack(zones);
+
+    if (!track) {
+      currentKey = "";
+      displayedKey = "";
+      currentTrack = null;
+      lastCommentary = "";
+      setZone(null);
+      setMeta(null);
+      setBadge(false);
+      setStatus("Sin reproducción");
+      setText("Activa la extensión y reproduce una pista.");
+      updateButtons();
+      return;
+    }
+
+    var newKey = trackKey(track);
+
+    showTrackInfo(track);
+
+    if (newKey !== displayedKey) {
+      showTrackLoading(track);
+    }
+
+    requestCommentary(track, false);
+    positionPanel();
+  }
+
+  function requestZoneUpdate() {
+    if (socket && socket.connected) {
+      socket.emit("getZone");
+    }
+  }
+
+  function connectSocket() {
+    ensurePanel();
+
+    if (typeof io === "undefined") {
+      setStatus("Sin Socket.IO");
+      setText("Socket.IO no está disponible en esta vista.");
+      updateButtons();
+      return;
+    }
+
+    if (socket) {
+      try { socket.close(); } catch (_e) {}
+      socket = null;
+    }
+
+    setStatus("Conectando");
+    socket = io();
+
+    socket.on("connect", function () {
+      setStatus("Conectado");
+      socket.emit("getZone");
+    });
+
+    socket.on("disconnect", function () {
+      setStatus("Desconectado");
+    });
+
+    socket.on("connect_error", function () {
+      setStatus("Error de conexión");
+    });
+
+    socket.on("zoneStatus", function (zones) {
+      handleZoneStatus(zones);
+    });
+  }
+
+  function setupDomWatcher() {
+    if (domObserver) {
+      try { domObserver.disconnect(); } catch (_e) {}
+    }
+
+    domObserver = new MutationObserver(function () {
+      var visible = getVisibleTrackFromDom();
+      var key = [visible.title || "", visible.artist || "", visible.album || ""].join("|");
+
+      if (key && key !== lastDomTrackKey) {
+        lastDomTrackKey = key;
+        requestZoneUpdate();
+      }
+
+      positionPanel();
+    });
+
+    domObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    });
+  }
+
+  function startPolling() {
+    if (pollTimer) clearInterval(pollTimer);
+
+    pollTimer = setInterval(function () {
+      if (document.hidden) return;
+
+      if (socket && socket.connected) {
+        socket.emit("getZone");
+      } else {
+        connectSocket();
+      }
+
+      positionPanel();
+    }, isMobileLayout() ? 3000 : 1500);
+  }
+
+  function boot() {
+    ensurePanel();
+    updateButtons();
+    connectSocket();
+    setupDomWatcher();
+    startPolling();
+
+    window.addEventListener("focus", function () {
+      requestZoneUpdate();
+      if (!socket || !socket.connected) connectSocket();
+      positionPanel();
+    });
+
+    window.addEventListener("resize", function () {
+      positionPanel();
+      applyResponsiveTypography();
+      startPolling();
+    });
+
+    window.addEventListener("hashchange", function () {
+      requestZoneUpdate();
+      positionPanel();
+    });
+
+    window.addEventListener("popstate", function () {
+      requestZoneUpdate();
+      positionPanel();
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) {
+        requestZoneUpdate();
+        if (!socket || !socket.connected) connectSocket();
+        positionPanel();
+      }
+    });
+
+    setTimeout(positionPanel, 600);
+    setTimeout(positionPanel, 1600);
+    setTimeout(positionPanel, 3000);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();

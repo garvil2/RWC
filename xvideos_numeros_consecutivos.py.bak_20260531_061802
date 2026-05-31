@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+xvideos_numeros_consecutivos.py
+--------------------------------
+Script para extraer números consecutivos de los comentarios de un vídeo de xvideos.com.
+
+Uso:
+    python3 xvideos_numeros_consecutivos.py
+
+El script pedirá la URL del vídeo, abrirá el navegador (Chromium headless),
+hará clic en "ver todos los comentarios", extraerá todos los comentarios,
+buscará secuencias de números consecutivos y guardará el resultado en un .txt.
+"""
+
+import re
+import sys
+import time
+import os
+from datetime import datetime
+
+# ── Selenium ──────────────────────────────────────────────────────────────────
+try:
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.chrome.service import Service
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.common.exceptions import (
+        TimeoutException, NoSuchElementException, ElementClickInterceptedException
+    )
+except ImportError:
+    print("ERROR: selenium no está instalado. Ejecuta: pip3 install selenium")
+    sys.exit(1)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONFIGURACIÓN
+# ══════════════════════════════════════════════════════════════════════════════
+WAIT_TIMEOUT      = 20      # segundos máx. esperando elementos
+SCROLL_PAUSE      = 1.5     # pausa entre scrolls para cargar más comentarios
+MAX_SCROLL_ROUNDS = 30      # máx. rondas de scroll para cargar comentarios
+MIN_SEQ_LENGTH    = 3       # longitud mínima de secuencia consecutiva a reportar
+OUTPUT_DIR        = os.path.dirname(os.path.abspath(__file__))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FUNCIONES AUXILIARES
+# ══════════════════════════════════════════════════════════════════════════════
+
+def crear_driver():
+    """Crea y devuelve un WebDriver de Chromium en modo headless."""
+    opts = Options()
+    opts.add_argument("--headless=new")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--window-size=1920,1080")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+    opts.add_argument(
+        "user-agent=Mozilla/5.0 (X11; Linux x86_64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
+
+    # Intentar con chromedriver del sistema; si no, dejar que Selenium lo gestione
+    try:
+        service = Service("/usr/bin/chromedriver")
+        driver = webdriver.Chrome(service=service, options=opts)
+    except Exception:
+        try:
+            driver = webdriver.Chrome(options=opts)
+        except Exception as e:
+            print(f"ERROR al iniciar Chromium: {e}")
+            print("Asegúrate de tener 'chromium' y 'chromedriver' instalados.")
+            sys.exit(1)
+
+    driver.execute_script(
+        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+    )
+    return driver
+
+
+def scroll_hasta_cargar_comentarios(driver):
+    """Hace scroll dentro de la sección de comentarios para cargar todos."""
+    print("  → Haciendo scroll para cargar todos los comentarios...")
+    last_count = 0
+    rounds_sin_cambio = 0
+
+    for i in range(MAX_SCROLL_ROUNDS):
+        # Scroll al final de la página
+        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(SCROLL_PAUSE)
+
+        # Contar comentarios actuales
+        comentarios = driver.find_elements(By.CSS_SELECTOR,
+            ".comment-content, .comment-text, .comment p, "
+            "[class*='comment'] p, .comments-list li, "
+            ".comment-body, .comment-message"
+        )
+        current_count = len(comentarios)
+
+        if current_count == last_count:
+            rounds_sin_cambio += 1
+            if rounds_sin_cambio >= 3:
+                print(f"  → Sin nuevos comentarios tras {i+1} rondas. Total: {current_count}")
+                break
+        else:
+            rounds_sin_cambio = 0
+            print(f"  → Ronda {i+1}: {current_count} comentarios cargados...")
+            last_count = current_count
+
+    return last_count
+
+
+def extraer_texto_comentarios(driver):
+    """Extrae el texto de todos los comentarios visibles en la página."""
+    textos = []
+
+    # Selectores CSS posibles para comentarios en xvideos
+    selectores = [
+        ".comment-content",
+        ".comment-text",
+        ".comment-message",
+        ".comment-body",
+        ".comments-list .comment p",
+        "[class*='comment-text']",
+        "[class*='comment-content']",
+        ".comment p",
+        "#comments .comment",
+        ".comment span",
+    ]
+
+    for selector in selectores:
+        elementos = driver.find_elements(By.CSS_SELECTOR, selector)
+        if elementos:
+            for el in elementos:
+                txt = el.text.strip()
+                if txt:
+                    textos.append(txt)
+            if textos:
+                print(f"  → Selector '{selector}' encontró {len(textos)} comentarios.")
+                break
+
+    # Fallback: buscar cualquier elemento con 'comment' en la clase
+    if not textos:
+        print("  → Usando fallback: buscando elementos con 'comment' en clase...")
+        elementos = driver.find_elements(By.XPATH,
+            "//*[contains(@class,'comment') and string-length(normalize-space(text()))>0]"
+        )
+        for el in elementos:
+            txt = el.text.strip()
+            if txt and len(txt) > 2:
+                textos.append(txt)
+
+    return textos
+
+
+def extraer_numeros_de_texto(texto):
+    """Extrae todos los números enteros de un texto."""
+    return [int(n) for n in re.findall(r'\b\d+\b', texto)]
+
+
+def encontrar_secuencias_consecutivas(numeros, min_longitud=MIN_SEQ_LENGTH):
+    """
+    Dado una lista de números (en orden de aparición),
+    encuentra todas las subsecuencias de números consecutivos
+    (diferencia de 1 entre elementos adyacentes) de longitud >= min_longitud.
+    """
+    if not numeros:
+        return []
+
+    secuencias = []
+    seq_actual = [numeros[0]]
+
+    for i in range(1, len(numeros)):
+        if numeros[i] == numeros[i-1] + 1:
+            seq_actual.append(numeros[i])
+        else:
+            if len(seq_actual) >= min_longitud:
+                secuencias.append(seq_actual[:])
+            seq_actual = [numeros[i]]
+
+    if len(seq_actual) >= min_longitud:
+        secuencias.append(seq_actual[:])
+
+    return secuencias
+
+
+def encontrar_numeros_en_comentarios(comentarios, min_longitud=MIN_SEQ_LENGTH):
+    """
+    Analiza todos los comentarios y busca:
+    1. Números consecutivos dentro de un mismo comentario.
+    2. Números consecutivos entre comentarios distintos (el último número
+       de un comentario y el primero del siguiente).
+    Devuelve un dict con los resultados.
+    """
+    resultados = {
+        "comentarios_con_numeros": [],
+        "secuencias_en_comentario": [],
+        "secuencias_entre_comentarios": [],
+        "todos_los_numeros_en_orden": [],
+    }
+
+    todos_numeros_global = []  # (numero, indice_comentario, texto_comentario)
+
+    for idx, comentario in enumerate(comentarios):
+        nums = extraer_numeros_de_texto(comentario)
+        if nums:
+            resultados["comentarios_con_numeros"].append({
+                "indice": idx + 1,
+                "texto": comentario,
+                "numeros": nums,
+            })
+            for n in nums:
+                todos_numeros_global.append((n, idx + 1, comentario[:80]))
+
+            # Buscar secuencias dentro del mismo comentario
+            seqs = encontrar_secuencias_consecutivas(nums, min_longitud)
+            for seq in seqs:
+                resultados["secuencias_en_comentario"].append({
+                    "indice_comentario": idx + 1,
+                    "texto_comentario": comentario,
+                    "secuencia": seq,
+                })
+
+    # Buscar secuencias entre comentarios (usando todos los números en orden)
+    solo_numeros = [t[0] for t in todos_numeros_global]
+    resultados["todos_los_numeros_en_orden"] = todos_numeros_global
+
+    seqs_global = encontrar_secuencias_consecutivas(solo_numeros, min_longitud)
+    for seq in seqs_global:
+        # Encontrar en qué comentarios aparecen estos números
+        comentarios_involucrados = []
+        for n in seq:
+            for num, idx_c, txt_c in todos_numeros_global:
+                if num == n and idx_c not in [c["indice"] for c in comentarios_involucrados]:
+                    comentarios_involucrados.append({"indice": idx_c, "texto": txt_c})
+                    break
+        resultados["secuencias_entre_comentarios"].append({
+            "secuencia": seq,
+            "comentarios": comentarios_involucrados,
+        })
+
+    return resultados
+
+
+def guardar_resultado(url, comentarios_raw, resultados, archivo_salida):
+    """Guarda el informe completo en un archivo .txt."""
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lineas = []
+
+    lineas.append("=" * 70)
+    lineas.append("  INFORME: NÚMEROS CONSECUTIVOS EN COMENTARIOS DE XVIDEOS")
+    lineas.append("=" * 70)
+    lineas.append(f"  Fecha/Hora : {ts}")
+    lineas.append(f"  URL        : {url}")
+    lineas.append(f"  Comentarios totales extraídos : {len(comentarios_raw)}")
+    lineas.append(f"  Comentarios con números       : {len(resultados['comentarios_con_numeros'])}")
+    lineas.append("=" * 70)
+    lineas.append("")
+
+    # ── Secuencias dentro de un comentario ────────────────────────────────────
+    lineas.append("─" * 70)
+    lineas.append("  SECUENCIAS CONSECUTIVAS DENTRO DE UN MISMO COMENTARIO")
+    lineas.append(f"  (longitud mínima: {MIN_SEQ_LENGTH})")
+    lineas.append("─" * 70)
+
+    if resultados["secuencias_en_comentario"]:
+        for item in resultados["secuencias_en_comentario"]:
+            lineas.append(f"\n  Comentario #{item['indice_comentario']}:")
+            lineas.append(f"  Texto    : {item['texto_comentario'][:120]}")
+            lineas.append(f"  Secuencia: {item['secuencia']}")
+            lineas.append(f"  Rango    : {item['secuencia'][0]} → {item['secuencia'][-1]} "
+                          f"({len(item['secuencia'])} números)")
+    else:
+        lineas.append("\n  (No se encontraron secuencias consecutivas dentro de comentarios individuales)")
+
+    lineas.append("")
+
+    # ── Secuencias entre comentarios ──────────────────────────────────────────
+    lineas.append("─" * 70)
+    lineas.append("  SECUENCIAS CONSECUTIVAS ENTRE COMENTARIOS (orden de aparición)")
+    lineas.append(f"  (longitud mínima: {MIN_SEQ_LENGTH})")
+    lineas.append("─" * 70)
+
+    if resultados["secuencias_entre_comentarios"]:
+        for item in resultados["secuencias_entre_comentarios"]:
+            lineas.append(f"\n  Secuencia: {item['secuencia']}")
+            lineas.append(f"  Rango    : {item['secuencia'][0]} → {item['secuencia'][-1]} "
+                          f"({len(item['secuencia'])} números)")
+            lineas.append("  Aparece en comentarios:")
+            for c in item["comentarios"]:
+                lineas.append(f"    #{c['indice']}: {c['texto']}")
+    else:
+        lineas.append("\n  (No se encontraron secuencias consecutivas entre comentarios)")
+
+    lineas.append("")
+
+    # ── Todos los comentarios con números ─────────────────────────────────────
+    lineas.append("─" * 70)
+    lineas.append("  TODOS LOS COMENTARIOS QUE CONTIENEN NÚMEROS")
+    lineas.append("─" * 70)
+
+    if resultados["comentarios_con_numeros"]:
+        for item in resultados["comentarios_con_numeros"]:
+            lineas.append(f"\n  #{item['indice']:4d} | Números: {item['numeros']}")
+            lineas.append(f"        | Texto  : {item['texto'][:120]}")
+    else:
+        lineas.append("\n  (Ningún comentario contiene números)")
+
+    lineas.append("")
+
+    # ── Todos los comentarios en bruto ────────────────────────────────────────
+    lineas.append("─" * 70)
+    lineas.append("  TODOS LOS COMENTARIOS EXTRAÍDOS (texto completo)")
+    lineas.append("─" * 70)
+    lineas.append("")
+
+    if comentarios_raw:
+        for i, c in enumerate(comentarios_raw, 1):
+            lineas.append(f"  [{i:4d}] {c}")
+    else:
+        lineas.append("  (No se extrajeron comentarios)")
+
+    lineas.append("")
+    lineas.append("=" * 70)
+    lineas.append("  FIN DEL INFORME")
+    lineas.append("=" * 70)
+
+    contenido = "\n".join(lineas)
+
+    with open(archivo_salida, "w", encoding="utf-8") as f:
+        f.write(contenido)
+
+    return contenido
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# FLUJO PRINCIPAL
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    print()
+    print("╔══════════════════════════════════════════════════════════════╗")
+    print("║   XVIDEOS - Extractor de números consecutivos en comentarios ║")
+    print("╚══════════════════════════════════════════════════════════════╝")
+    print()
+
+    # ── Pedir URL ─────────────────────────────────────────────────────────────
+    url = input("  Introduce la URL del vídeo de xvideos.com: ").strip()
+    if not url:
+        print("ERROR: No se introdujo ninguna URL.")
+        sys.exit(1)
+    if not url.startswith("http"):
+        url = "https://" + url
+
+    # ── Nombre del archivo de salida ──────────────────────────────────────────
+    ts_archivo = datetime.now().strftime("%Y%m%d_%H%M%S")
+    archivo_salida = os.path.join(OUTPUT_DIR, f"xvideos_numeros_{ts_archivo}.txt")
+
+    print(f"\n  URL: {url}")
+    print(f"  Resultado se guardará en: {archivo_salida}")
+    print()
+
+    # ── Iniciar navegador ─────────────────────────────────────────────────────
+    print("  [1/5] Iniciando Chromium headless...")
+    driver = crear_driver()
+    wait = WebDriverWait(driver, WAIT_TIMEOUT)
+
+    try:
+        # ── Navegar a la página ───────────────────────────────────────────────
+        print(f"  [2/5] Navegando a la página...")
+        driver.get(url)
+        time.sleep(3)
+
+        # Aceptar cookies si aparece el banner
+        for selector_cookie in [
+            "button[id*='accept']", "button[class*='accept']",
+            "button[id*='cookie']", ".cookie-accept", "#accept-cookies",
+            "button:contains('Accept')", "[data-testid='accept-button']",
+        ]:
+            try:
+                btn = driver.find_element(By.CSS_SELECTOR, selector_cookie)
+                btn.click()
+                print("  → Banner de cookies aceptado.")
+                time.sleep(1)
+                break
+            except Exception:
+                pass
+
+        # ── Hacer clic en "Ver todos los comentarios" ─────────────────────────
+        print("  [3/5] Buscando botón 'Ver todos los comentarios'...")
+
+        botones_encontrados = False
+        # Posibles textos/selectores del botón en xvideos
+        selectores_boton = [
+            # Por texto
+            "//button[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'all comments')]",
+            "//a[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'all comments')]",
+            "//button[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'ver todos')]",
+            "//a[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'ver todos')]",
+            "//button[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'comments')]",
+            "//a[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'comments')]",
+            "//span[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'all comments')]/..",
+            "//span[contains(translate(text(),'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'comments')]/..",
+            # Por clase/id
+            "//a[contains(@href,'#comments')]",
+            "//*[@id='comments-link']",
+            "//*[contains(@class,'comments-link')]",
+            "//*[contains(@class,'show-comments')]",
+            "//*[contains(@class,'load-comments')]",
+            "//*[contains(@class,'all-comments')]",
+        ]
+
+        for xpath in selectores_boton:
+            try:
+                elementos = driver.find_elements(By.XPATH, xpath)
+                for el in elementos:
+                    if el.is_displayed():
+                        driver.execute_script("arguments[0].scrollIntoView(true);", el)
+                        time.sleep(0.5)
+                        try:
+                            el.click()
+                        except ElementClickInterceptedException:
+                            driver.execute_script("arguments[0].click();", el)
+                        print(f"  → Botón encontrado y clicado: '{el.text[:60]}'")
+                        botones_encontrados = True
+                        time.sleep(2)
+                        break
+            except Exception:
+                pass
+            if botones_encontrados:
+                break
+
+        if not botones_encontrados:
+            print("  → No se encontró botón específico. Intentando scroll a sección de comentarios...")
+            # Intentar scroll a la sección de comentarios directamente
+            try:
+                seccion = driver.find_element(By.CSS_SELECTOR,
+                    "#comments, .comments, [id*='comment'], [class*='comment-section']"
+                )
+                driver.execute_script("arguments[0].scrollIntoView(true);", seccion)
+                time.sleep(2)
+            except Exception:
+                # Scroll al final de la página
+                driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+                time.sleep(2)
+
+        # ── Cargar todos los comentarios con scroll ───────────────────────────
+        print("  [4/5] Cargando comentarios...")
+        total_cargados = scroll_hasta_cargar_comentarios(driver)
+
+        # ── Extraer texto de comentarios ──────────────────────────────────────
+        comentarios_raw = extraer_texto_comentarios(driver)
+        print(f"  → {len(comentarios_raw)} comentarios extraídos.")
+
+        if not comentarios_raw:
+            print("\n  AVISO: No se pudieron extraer comentarios.")
+            print("  Posibles causas:")
+            print("    - La página requiere login para ver comentarios.")
+            print("    - Los comentarios se cargan con JavaScript dinámico no compatible.")
+            print("    - La estructura HTML de xvideos ha cambiado.")
+            print("    - La URL no es válida o el vídeo no existe.")
+            # Guardar el HTML para diagnóstico
+            html_debug = os.path.join(OUTPUT_DIR, f"xvideos_debug_{ts_archivo}.html")
+            with open(html_debug, "w", encoding="utf-8") as f:
+                f.write(driver.page_source)
+            print(f"\n  HTML guardado para diagnóstico en: {html_debug}")
+
+        # ── Analizar números consecutivos ─────────────────────────────────────
+        print("  [5/5] Analizando números consecutivos...")
+        resultados = encontrar_numeros_en_comentarios(comentarios_raw)
+
+        total_seqs = (len(resultados["secuencias_en_comentario"]) +
+                      len(resultados["secuencias_entre_comentarios"]))
+        print(f"  → {total_seqs} secuencias consecutivas encontradas.")
+
+        # ── Guardar resultado ─────────────────────────────────────────────────
+        contenido = guardar_resultado(url, comentarios_raw, resultados, archivo_salida)
+
+        print()
+        print("─" * 60)
+        print(f"  ✓ Resultado guardado en: {archivo_salida}")
+        print("─" * 60)
+        print()
+
+        # Mostrar resumen en pantalla
+        print("  RESUMEN:")
+        print(f"    Comentarios totales  : {len(comentarios_raw)}")
+        print(f"    Con números          : {len(resultados['comentarios_con_numeros'])}")
+        print(f"    Seqs. en comentario  : {len(resultados['secuencias_en_comentario'])}")
+        print(f"    Seqs. entre coments. : {len(resultados['secuencias_entre_comentarios'])}")
+        print()
+
+        if resultados["secuencias_en_comentario"]:
+            print("  SECUENCIAS ENCONTRADAS (dentro de comentarios):")
+            for item in resultados["secuencias_en_comentario"]:
+                print(f"    #{item['indice_comentario']}: {item['secuencia']} "
+                      f"({item['secuencia'][0]}→{item['secuencia'][-1]})")
+
+        if resultados["secuencias_entre_comentarios"]:
+            print("  SECUENCIAS ENCONTRADAS (entre comentarios):")
+            for item in resultados["secuencias_entre_comentarios"]:
+                print(f"    {item['secuencia']} ({item['secuencia'][0]}→{item['secuencia'][-1]})")
+
+    finally:
+        driver.quit()
+
+    print()
+    print(f"  Archivo de resultados: {archivo_salida}")
+    print()
+
+
+if __name__ == "__main__":
+    main()

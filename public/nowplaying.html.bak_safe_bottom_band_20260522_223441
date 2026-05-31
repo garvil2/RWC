@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <title>Roon Web Controller - Now Playing</title>
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="format-detection" content="telephone=no" />
+    <link rel="apple-touch-icon" href="/favicons/apple-icon.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <script>
+      (function(a, b, c) {
+        if (c in b && b[c]) {
+          var d,
+            e = a.location,
+            f = /^(a|html)$/i;
+          a.addEventListener(
+            "click",
+            function(a) {
+              d = a.target;
+              while (!f.test(d.nodeName)) d = d.parentNode;
+              "href" in d &&
+                (d.href.indexOf("http") || ~d.href.indexOf(e.host)) &&
+                (a.preventDefault(), (e.href = d.href));
+            },
+            !1
+          );
+        }
+      })(document, window.navigator, "standalone");
+    </script>
+    <link
+      rel="shortcut icon"
+      href="/favicons/favicon.ico"
+      type="image/x-icon"
+    />
+    <link rel="icon" href="/favicons/favicon.ico" type="image/x-icon" />
+    <link rel="stylesheet" type="text/css" href="/css/site.css" />
+    <link rel="stylesheet" type="text/css" href="/css/nowplaying.css" />
+    <style id="loropi-commentary-band-css">
+      :root {
+        --loropi-commentary-band-height: 72px;
+        --loropi-commentary-band-gap: 12px;
+        --loropi-commentary-reserved-space: calc(var(--loropi-commentary-band-height) + var(--loropi-commentary-band-gap) * 2);
+      }
+
+      html.loropi-commentary-reserve,
+      body.loropi-commentary-reserve {
+        overflow: hidden !important;
+      }
+
+      body.loropi-commentary-reserve {
+        box-sizing: border-box !important;
+      }
+
+      body.loropi-commentary-reserve #isPlaying {
+        height: calc(100dvh - var(--loropi-commentary-reserved-space)) !important;
+        max-height: calc(100dvh - var(--loropi-commentary-reserved-space)) !important;
+        overflow: hidden !important;
+      }
+
+      #llama-commentary-ticker-bar {
+        position: fixed !important;
+        left: clamp(14px, 2.6vw, 42px) !important;
+        right: clamp(14px, 2.6vw, 42px) !important;
+        top: auto !important;
+        bottom: var(--loropi-commentary-band-gap) !important;
+        width: auto !important;
+        height: var(--loropi-commentary-band-height) !important;
+        max-height: var(--loropi-commentary-band-height) !important;
+        z-index: 60 !important;
+        display: flex !important;
+        align-items: center !important;
+        gap: 12px !important;
+        padding: 8px 10px !important;
+        box-sizing: border-box !important;
+        border-radius: 20px !important;
+        background:
+          radial-gradient(circle at 12% 0%, rgba(56,189,248,.24), transparent 34%),
+          linear-gradient(180deg, rgba(15,23,42,.96), rgba(2,6,23,.96)) !important;
+        border: 1px solid rgba(255,255,255,.18) !important;
+        box-shadow:
+          inset 0 1px 0 rgba(255,255,255,.12),
+          0 18px 48px rgba(0,0,0,.48) !important;
+        backdrop-filter: blur(18px) saturate(1.18) !important;
+        -webkit-backdrop-filter: blur(18px) saturate(1.18) !important;
+        overflow: hidden !important;
+        pointer-events: none !important;
+        transform: none !important;
+      }
+
+      #llama-commentary-ticker-bar [data-loropi-ticker-label="1"] {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        flex: 0 0 auto !important;
+        align-self: stretch !important;
+        padding: 0 18px !important;
+        border-radius: 15px !important;
+        background: linear-gradient(180deg, rgba(56,189,248,.28), rgba(59,130,246,.16)) !important;
+        border: 1px solid rgba(125,211,252,.32) !important;
+        color: rgba(240,249,255,.98) !important;
+        font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+        font-size: 12px !important;
+        font-weight: 950 !important;
+        letter-spacing: .14em !important;
+        text-transform: uppercase !important;
+        text-shadow: 0 2px 4px rgba(0,0,0,.55) !important;
+        white-space: nowrap !important;
+      }
+
+      #llama-commentary-ticker-bar .loropi-global-ticker-text {
+        flex: 1 1 auto !important;
+        min-width: 0 !important;
+        width: auto !important;
+        height: 48px !important;
+        min-height: 48px !important;
+        max-height: 48px !important;
+        line-height: 48px !important;
+        padding: 0 22px !important;
+        box-sizing: border-box !important;
+        border-radius: 16px !important;
+        background: linear-gradient(90deg, rgba(255,255,255,.075), rgba(255,255,255,.028)) !important;
+        border: 1px solid rgba(255,255,255,.11) !important;
+        box-shadow: inset 0 1px 0 rgba(255,255,255,.08) !important;
+        color: rgba(255,255,255,.99) !important;
+        font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+        font-size: 20px !important;
+        font-weight: 850 !important;
+        letter-spacing: .006em !important;
+        text-shadow: 0 2px 5px rgba(0,0,0,.78) !important;
+        white-space: nowrap !important;
+        overflow-x: hidden !important;
+        overflow-y: hidden !important;
+        text-overflow: clip !important;
+        scrollbar-width: none !important;
+        -ms-overflow-style: none !important;
+        -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 26px, #000 calc(100% - 26px), transparent 100%) !important;
+        mask-image: linear-gradient(90deg, transparent 0, #000 26px, #000 calc(100% - 26px), transparent 100%) !important;
+      }
+
+      #llama-commentary-ticker-bar .loropi-global-ticker-text::-webkit-scrollbar {
+        display: none !important;
+        width: 0 !important;
+        height: 0 !important;
+      }
+
+      @media (max-width: 760px) {
+        :root {
+          --loropi-commentary-band-height: 58px;
+          --loropi-commentary-band-gap: 8px;
+        }
+
+        body.loropi-commentary-reserve #isPlaying {
+          height: calc(100dvh - var(--loropi-commentary-reserved-space)) !important;
+          max-height: calc(100dvh - var(--loropi-commentary-reserved-space)) !important;
+        }
+
+        #llama-commentary-ticker-bar {
+          left: 8px !important;
+          right: 8px !important;
+          border-radius: 16px !important;
+          gap: 0 !important;
+          padding: 7px !important;
+        }
+
+        #llama-commentary-ticker-bar [data-loropi-ticker-label="1"] {
+          display: none !important;
+        }
+
+        #llama-commentary-ticker-bar .loropi-global-ticker-text {
+          height: 42px !important;
+          min-height: 42px !important;
+          max-height: 42px !important;
+          line-height: 42px !important;
+          padding: 0 14px !important;
+          border-radius: 12px !important;
+          font-size: 17px !important;
+          font-weight: 820 !important;
+          -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%) !important;
+          mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%) !important;
+        }
+      }
+    </style>
+    <script src="/jquery/jquery.min.js"></script>
+    <script src="/js/jquery.simplemarquee.js"></script>
+    <script src="/js/color-thief.js"></script>
+    <script src="/js-cookie/js.cookie.js"></script>
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="/js/NoSleep.min.js"></script>
+    <script src="/js/nowplaying.js"></script>
+    <script>
+      $(window).on("orientationchange", function(event) {
+        fixFontSize();
+      });
+
+      $(window).resize(function() {
+        fixFontSize();
+      });
+    </script>
+  </head>
+  <body>
+    <div id="coverBackground"></div>
+    <div id="colorBackground"></div>
+    <div id="notPlaying">
+      <div class="messages">
+        <p>Nothing playing on</p>
+        <button
+          type="button"
+          class="buttonZoneName buttonActive messages"
+          onclick="$('#overlayZoneList').show()"
+          name="Zone List"
+          aria-label="Zone List"
+        >
+          zoneList
+        </button>
+      </div>
+    </div>
+    <div id="isPlaying">
+      <div id="containerCoverImage"></div>
+      <div id="containerMusicInfo">
+        <div id="line1" class="colorChange textBold lineMusicInfo">&nbsp;</div>
+        <div id="line2" class="colorChange lineMusicInfo">&nbsp;</div>
+        <div id="line3" class="colorChange lineMusicInfo">&nbsp;</div>
+        <div id="controlsPlayer">
+          <button
+            type="button"
+            id="controlPrev"
+            class="buttonPartialHeight playerButton"
+            name="Previous"
+            aria-label="Previous"
+          ></button>
+          <button
+            type="button"
+            id="controlPlayPauseStop"
+            class="buttonFillHeight playerButton"
+            name="Play Pause"
+            aria-label="Play Pause"
+          ></button>
+          <button
+            type="button"
+            id="controlNext"
+            class="buttonPartialHeight playerButton"
+            name="Next"
+            aria-label="Next"
+          ></button>
+        </div>
+        <div id="containerTrackSeek">
+          <div id="trackSeek">
+            <div id="trackSeekValue">
+              <span id="seekPosition" class="left">&nbsp;</span>
+              <span id="seekLength" class="right">&nbsp;</span>
+            </div>
+          </div>
+        </div>
+        <div id="containerZoneList">
+          <button
+            type="button"
+            class="buttonZoneName textBold buttonAvailable colorChange"
+            id="nowplayingZoneList"
+            onclick="$('#overlayZoneList').show()"
+            name="Zone List"
+            aria-label="Zone List"
+          >
+            zoneList
+          </button>
+        </div>
+        <div id="controlsSettings">
+          <button
+            type="button"
+            class="buttonFillHeight settingsButton"
+            id="buttonLoop"
+          ></button>
+          <button
+            type="button"
+            class="buttonFillHeight settingsButton"
+            id="buttonShuffle"
+          ></button>
+          <button
+            type="button"
+            class="buttonFillHeight settingsButton"
+            id="buttonRadio"
+          ></button>
+          <button
+            type="button"
+            class="buttonFillHeight settingsButton buttonAvailable"
+            id="buttonVolume"
+            onclick="$('#overlayVolume').show()"
+            name="Show Volume Controls"
+            aria-label="Show Volume Controls"
+          ></button>
+          <button
+            type="button"
+            class="buttonFillHeight settingsButton buttonAvailable"
+            id="buttonSettings"
+            onclick="$('#overlaySettings').show()"
+            name="Show Settings"
+            aria-label="Show Settings"
+          ></button>
+        </div>
+      </div>
+    </div>
+    <div id="overlayVolume" class="overlay">
+      <div class="overlayBackground" onclick="$('#overlayVolume').hide()"></div>
+      <div class="overlayContent"><span id="volumeList"></span></div>
+    </div>
+    <div id="overlayZoneList" class="overlay">
+      <div
+        class="overlayBackground"
+        onclick="$('#overlayZoneList').hide()"
+      ></div>
+      <div class="overlayContent">
+        <span class="overlayList zoneList"></span>
+      </div>
+    </div>
+    <div id="overlaySettings" class="overlay">
+      <div
+        class="overlayBackground"
+        onclick="$('#overlaySettings').hide()"
+      ></div>
+      <div class="overlayContent">
+        <div class="overlayList settingsList">
+          <div class="overlayListRow">
+            <button
+              type="button"
+              class="buttonOverlay"
+              id="buttonThemeDark"
+              onclick="setTheme('dark')"
+              name="Select dark theme"
+              aria-label="Select dark theme"
+            >
+              Dark
+            </button>
+            <button
+              type="button"
+              class="buttonOverlay"
+              id="buttonThemeColor"
+              onclick="setTheme('color')"
+              name="Select dominant color theme"
+              aria-label="Select dominant color theme"
+            >
+              Color
+            </button>
+            <button
+              type="button"
+              class="buttonOverlay"
+              id="buttonThemeCover"
+              onclick="setTheme('cover')"
+              name="Select cover art theme"
+              aria-label="Select cover art theme"
+            >
+              Cover
+            </button>
+          </div>
+          <hr />
+          <div class="overlayListRow">
+            <div class="textBold">Notifications</div>
+            <div>
+              <label class="settingsSwitch">
+                <input
+                  type="checkbox"
+                  id="notificationsSwitch"
+                  onclick="toggleNotifications()"
+                  name="Toggle desktop notifications on song change"
+                  aria-label="Toggle desktop notifications on song change"
+                />
+                <span class="settingsSlider"></span>
+              </label>
+            </div>
+          </div>
+          <hr />
+          <div class="overlayListRow">
+            <div class="textBold">Use Circle Icons</div>
+            <div>
+              <label class="settingsSwitch">
+                <input
+                  type="checkbox"
+                  id="circleIconsSwitch"
+                  onclick="toggleCircleIcon()"
+                  name="Toggle circle icons for playback controls"
+                  aria-label="Toggle circle icons for playback controls"
+                />
+                <span class="settingsSlider"></span>
+              </label>
+            </div>
+          </div>
+          <hr />
+          <div class="overlayListRow">
+            <div class="textBold">Use 4k Images</div>
+            <div>
+              <label class="settingsSwitch">
+                <input
+                  type="checkbox"
+                  id="4kImagesSwitch"
+                  onclick="toggle4kImages()"
+                  name="Toggle 4k cover images"
+                  aria-label="Toggle 4k cover images"
+                />
+                <span class="settingsSlider"></span>
+              </label>
+            </div>
+          </div>
+          <hr />
+          <div class="overlayListRow">
+            <div class="textBold">Disable screensaver while playing</div>
+            <div>
+              <label class="settingsSwitch">
+                <input
+                  type="checkbox"
+                  id="screensaverSwitch"
+                  onclick="toggleScreensaver()"
+                  name="Toggle disabling the screen saver"
+                  aria-label="Toggle disabling the screen saver"
+                />
+                <span class="settingsSlider"></span>
+              </label>
+            </div>
+          </div>
+          <hr />
+        </div>
+      </div>
+    </div>
+    <script src="/llama-commentary.js?v=1779481886"></script>
+</body>
+</html>
