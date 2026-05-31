@@ -99,7 +99,7 @@ try {
   } catch (_e) {}
 
   function saveSpeed(v) {
-    userSpeedPxS = clamp(v, 20, 120);
+    userSpeedPxS = Math.max(20, Math.min(120, v));
     try {
       localStorage.setItem("loropi_ticker_speed", String(userSpeedPxS));
     } catch (_e) {}
@@ -107,6 +107,9 @@ try {
     if (commentTickerTimer || commentTickerRaf) {
       startCommentTickerSoon();
     }
+    // Si queremos que el cambio de velocidad afecte al tiempo de permanencia actual:
+    try { clearLoop(); } catch (_e) {}
+    try { if (generatedComments && generatedComments.length) startLoop(loopIndex); } catch (_e) {}
   }
 
   function clean(v) {
@@ -1743,27 +1746,53 @@ try {
     const words = String(text || "").trim().split(/\s+/).filter(Boolean).length;
     if (!words) return COMMENT_MIN_AFTER_FINISH_MS;
 
-    let scrollDuration = 0;
+    // We must precisely match the real ticker logic so the next comment is triggered
+    // right after the previous one finishes scrolling.
     if (bodyEl) {
       const clientWidth = bodyEl.clientWidth || window.innerWidth - 60;
-      const textWidth = (text || "").length * 10;
-      const maxScroll = Math.max(0, textWidth - clientWidth);
+
+      // Calculate exact text width by using a temporary hidden span with the same styles
+      let exactScrollWidth = 0;
+      try {
+        const temp = document.createElement("span");
+        temp.style.visibility = "hidden";
+        temp.style.position = "absolute";
+        temp.style.whiteSpace = "nowrap";
+        temp.style.fontFamily = window.getComputedStyle(bodyEl).fontFamily;
+        temp.style.fontSize = window.getComputedStyle(bodyEl).fontSize;
+        temp.style.fontWeight = window.getComputedStyle(bodyEl).fontWeight;
+        temp.style.letterSpacing = window.getComputedStyle(bodyEl).letterSpacing;
+        temp.textContent = text;
+        document.body.appendChild(temp);
+        // El padding de bodyEl afecta al maxScroll
+        const style = window.getComputedStyle(bodyEl);
+        const paddingLeft = parseFloat(style.paddingLeft) || 0;
+        const paddingRight = parseFloat(style.paddingRight) || 0;
+        exactScrollWidth = temp.offsetWidth + paddingLeft + paddingRight;
+        document.body.removeChild(temp);
+      } catch (_e) {
+        // Fallback
+        exactScrollWidth = (text || "").length * 10;
+      }
+
+      const maxScroll = Math.max(0, exactScrollWidth - clientWidth);
+
       if (maxScroll > COMMENT_TICKER_MIN_OVERFLOW_PX) {
         const duration = Math.round(maxScroll * 1000 / userSpeedPxS);
-        scrollDuration = COMMENT_TICKER_START_DELAY_MS + duration + COMMENT_TICKER_RESTART_PAUSE_MS + 2500;
+        // El tiempo es: delay inicial (250) + duracion animacion + tiempo de desvanecimiento (80 de swapText) + margen
+        return COMMENT_TICKER_START_DELAY_MS + duration + COMMENT_TICKER_RESTART_PAUSE_MS + 250;
       }
     }
 
+    // Fallback if no scroll happens
     const wordsPerMinute = 180;
     const msPerWord = 60000 / wordsPerMinute;
     const estimated = Math.round(words * msPerWord);
 
-    const baseTime = Math.max(
+    return Math.max(
       COMMENT_MIN_AFTER_FINISH_MS,
       Math.min(COMMENT_MAX_AFTER_FINISH_MS, estimated)
     );
-
-    return Math.max(baseTime, scrollDuration);
   }
 
   function delayBeforeNextComment(commentInfo) {
@@ -1784,15 +1813,30 @@ try {
 
     if (!generatedComments.length) return;
 
-    // Concat all available comments
-    const available = generatedComments.filter(Boolean);
-    if (!available.length) return;
+    loopIndex = typeof startIndex === "number" ? startIndex : generatedComments.length - 1;
 
-    const concatText = available.join("     •     ");
-    swapText(concatText);
+    function next() {
+      if (!currentTrack || !generatedComments.length || loading || variantsOpen) return;
 
-    lastCommentary = commentaryCopyText(generatedComments);
-    setStatus("Listo · " + available.length + "/" + generatedComments.length);
+      loopIndex = (loopIndex + 1) % generatedComments.length;
+      if (!generatedComments[loopIndex]) {
+         // Si el siguiente comentario está vacío, avanza de nuevo
+         const initialIndex = loopIndex;
+         while(!generatedComments[loopIndex]) {
+             loopIndex = (loopIndex + 1) % generatedComments.length;
+             if (loopIndex === initialIndex) break; // evitar loop infinito si todos vacios
+         }
+      }
+      swapText(generatedComments[loopIndex]);
+      lastCommentary = commentaryCopyText(generatedComments);
+      setStatus("Listo · " + (loopIndex + 1) + "/" + generatedComments.length);
+
+      const delay = estimateReadTimeMs(generatedComments[loopIndex]);
+      loopTimer = setTimeout(next, delay);
+    }
+
+    const initialDelay = estimateReadTimeMs(generatedComments[loopIndex]);
+    loopTimer = setTimeout(next, initialDelay);
   }
 
 
@@ -2142,6 +2186,7 @@ try {
 
     for (let i = 0; i < 3; i++) {
       const item = document.createElement("div");
+      item.style.display = "block"; // Asegurar que sea visible
       item.style.padding = "12px";
       item.style.background = "linear-gradient(180deg, rgba(255,255,255,.02), rgba(255,255,255,.01))";
       item.style.border = "1px solid rgba(255,255,255,.04)";
@@ -2331,15 +2376,11 @@ try {
 
           // Si la transición aún está terminando, el texto queda preparado
           // y aparece en cuanto la caja termina el fundido.
-          const tempComments = [...generatedComments];
-          tempComments[index - 1] = streamedText;
-          const available = tempComments.filter(Boolean);
-          const concatText = available.join("     •     ");
-          queueCommentBoxStreamText(concatText || PENDING_TEXT, visualToken);
+          queueCommentBoxStreamText(streamedText || PENDING_TEXT, visualToken);
 
-          lastCommentary = commentaryCopyText(
-            generatedComments.concat([streamedText]).filter(Boolean)
-          );
+          if (variantsOpen) {
+            refreshVariantsModal(index - 1, streamedText);
+          }
 
           updateButtons();
         },
