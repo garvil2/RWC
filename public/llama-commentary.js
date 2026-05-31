@@ -20,9 +20,6 @@ try {
   // LOROPI: autoscroll horizontal tipo rótulo de noticias.
   const COMMENT_TICKER_START_DELAY_MS = 250;
   const COMMENT_TICKER_RESTART_PAUSE_MS = 650;
-  const COMMENT_TICKER_MIN_MS = 13000;
-  const COMMENT_TICKER_MAX_MS = 56000;
-  const COMMENT_TICKER_MS_PER_PX = 24;
   const COMMENT_TICKER_MIN_OVERFLOW_PX = 10;
 
   // Tiempo de lectura contado desde que el comentario empieza a aparecer,
@@ -56,6 +53,8 @@ try {
   let copyBtn = null;
   let collapseBtn = null;
   let variantsBtn = null;
+  let speedMinusBtn = null;
+  let speedPlusBtn = null;
   let variantsModal = null;
   let variantsOpen = false;
   let variantsIndex = 0;
@@ -87,6 +86,28 @@ try {
     localStorage.removeItem("llamaCommentaryCollapsed");
     localStorage.setItem("llamaCommentaryCollapsed", "0");
   } catch (_e) {}
+
+  let userSpeedPxS = 40;
+  try {
+    const s = localStorage.getItem("loropi_ticker_speed");
+    if (s) {
+      const v = parseInt(s, 10);
+      if (!isNaN(v) && v >= 20 && v <= 120) {
+        userSpeedPxS = v;
+      }
+    }
+  } catch (_e) {}
+
+  function saveSpeed(v) {
+    userSpeedPxS = clamp(v, 20, 120);
+    try {
+      localStorage.setItem("loropi_ticker_speed", String(userSpeedPxS));
+    } catch (_e) {}
+    // trigger immediate speed change if ticker is running
+    if (commentTickerTimer || commentTickerRaf) {
+      startCommentTickerSoon();
+    }
+  }
 
   function clean(v) {
     return String(v || "").replace(/\s+/g, " ").trim();
@@ -176,6 +197,7 @@ try {
     if (loopTimer) clearTimeout(loopTimer);
     loopTimer = null;
     loopIndex = 0;
+    try { cancelCommentTicker(true); } catch (_e) {}
   }
 
   function clearActiveRequest() {
@@ -613,8 +635,14 @@ try {
 
     right.appendChild(statusEl);
     right.appendChild(refreshBtn);
+    speedMinusBtn = createButton("S−", "Reducir velocidad");
+    speedPlusBtn = createButton("S+", "Aumentar velocidad");
+
     right.appendChild(copyBtn);
-    variantsBtn = createButton("⋯", "Ver variantes");
+    right.appendChild(speedMinusBtn);
+    right.appendChild(speedPlusBtn);
+
+    variantsBtn = createButton("▾", "Ver comentarios");
     variantsBtn.style.width = "36px";
     variantsBtn.style.height = "36px";
     variantsBtn.style.minWidth = "36px";
@@ -734,6 +762,14 @@ try {
 
     bindPress(variantsBtn, function () {
       openVariantsModal();
+    });
+
+    bindPress(speedMinusBtn, function () {
+      saveSpeed(userSpeedPxS - 10);
+    });
+
+    bindPress(speedPlusBtn, function () {
+      saveSpeed(userSpeedPxS + 10);
     });
 
     // clicking indicator dots (delegated)
@@ -1713,10 +1749,7 @@ try {
       const textWidth = (text || "").length * 10;
       const maxScroll = Math.max(0, textWidth - clientWidth);
       if (maxScroll > COMMENT_TICKER_MIN_OVERFLOW_PX) {
-        const duration = Math.max(
-          COMMENT_TICKER_MIN_MS,
-          Math.min(COMMENT_TICKER_MAX_MS, Math.round(maxScroll * COMMENT_TICKER_MS_PER_PX))
-        );
+        const duration = Math.round(maxScroll * 1000 / userSpeedPxS);
         scrollDuration = COMMENT_TICKER_START_DELAY_MS + duration + COMMENT_TICKER_RESTART_PAUSE_MS + 2500;
       }
     }
@@ -1751,22 +1784,15 @@ try {
 
     if (!generatedComments.length) return;
 
-    loopIndex = typeof startIndex === "number" ? startIndex : generatedComments.length - 1;
+    // Concat all available comments
+    const available = generatedComments.filter(Boolean);
+    if (!available.length) return;
 
-    function next() {
-      if (!currentTrack || !generatedComments.length || loading || variantsOpen) return;
+    const concatText = available.join("     •     ");
+    swapText(concatText);
 
-      loopIndex = (loopIndex + 1) % generatedComments.length;
-      swapText(generatedComments[loopIndex]);
-      lastCommentary = commentaryCopyText(generatedComments);
-      setStatus("Listo · " + (loopIndex + 1) + "/" + generatedComments.length);
-
-      const delay = estimateReadTimeMs(generatedComments[loopIndex]);
-      loopTimer = setTimeout(next, delay);
-    }
-
-    const initialDelay = estimateReadTimeMs(generatedComments[loopIndex]);
-    loopTimer = setTimeout(next, initialDelay);
+    lastCommentary = commentaryCopyText(generatedComments);
+    setStatus("Listo · " + available.length + "/" + generatedComments.length);
   }
 
 
@@ -1816,10 +1842,7 @@ try {
         return;
       }
 
-      const duration = Math.max(
-        COMMENT_TICKER_MIN_MS,
-        Math.min(COMMENT_TICKER_MAX_MS, Math.round(maxScroll * COMMENT_TICKER_MS_PER_PX))
-      );
+      const duration = Math.round(maxScroll * 1000 / userSpeedPxS);
 
       const start = performance.now();
 
@@ -2308,7 +2331,11 @@ try {
 
           // Si la transición aún está terminando, el texto queda preparado
           // y aparece en cuanto la caja termina el fundido.
-          queueCommentBoxStreamText(streamedText || PENDING_TEXT, visualToken);
+          const tempComments = [...generatedComments];
+          tempComments[index - 1] = streamedText;
+          const available = tempComments.filter(Boolean);
+          const concatText = available.join("     •     ");
+          queueCommentBoxStreamText(concatText || PENDING_TEXT, visualToken);
 
           lastCommentary = commentaryCopyText(
             generatedComments.concat([streamedText]).filter(Boolean)
@@ -2453,6 +2480,7 @@ try {
       setStatus(generatedComments[1] ? "Listo · 2/3" : "Listo · 1/3");
       updateButtons();
       try { updateVariantIndicators(); } catch (_e) {}
+      startLoop(0); // Update display with new comment
 
       setStatus("Preparando 3/3");
       const threeResult = await fetchOneCommentary(track, 3, controller ? controller.signal : null)
@@ -2465,6 +2493,7 @@ try {
       setStatus("Listo · " + generatedComments.filter(Boolean).length + "/3");
       updateButtons();
       try { updateVariantIndicators(); } catch (_e) {}
+      startLoop(0); // Update display with new comment
 
       activeController = null;
     } catch (err) {
