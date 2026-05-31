@@ -175,7 +175,6 @@ try {
   function clearLoop() {
     if (loopTimer) clearTimeout(loopTimer);
     loopTimer = null;
-    loopIndex = 0;
   }
 
   function clearActiveRequest() {
@@ -191,6 +190,20 @@ try {
     return items.map(function (txt, idx) {
       return "Comentario " + (idx + 1) + ": " + (txt || "");
     }).join("\n\n");
+  }
+
+
+  function getCombinedCommentaryText(streamingIndex, streamingText) {
+    const parts = [];
+    for (let i = 0; i < 3; i++) {
+      if (i === streamingIndex && streamingText) {
+        parts.push(streamingText);
+      } else if (generatedComments[i]) {
+        parts.push(generatedComments[i]);
+      }
+    }
+    const combined = parts.filter(Boolean).join(" \u2014 ");
+    return combined || "Esperando información de reproducción...";
   }
 
   function setStatus(text) {
@@ -614,7 +627,8 @@ try {
     right.appendChild(statusEl);
     right.appendChild(refreshBtn);
     right.appendChild(copyBtn);
-    variantsBtn = createButton("⋯", "Ver variantes");
+    variantsBtn = createButton("▾", "Expandir historial de comentarios");
+    variantsBtn.style.fontSize = "16px";
     variantsBtn.style.width = "36px";
     variantsBtn.style.height = "36px";
     variantsBtn.style.minWidth = "36px";
@@ -699,14 +713,7 @@ try {
 
     tickerBarEl.appendChild(tickerLabelEl);
     // indicators (dots) for variants
-    variantsIndicators = document.createElement("div");
-    variantsIndicators.style.display = "flex";
-    variantsIndicators.style.gap = "6px";
-    variantsIndicators.style.alignItems = "center";
-    variantsIndicators.style.pointerEvents = "auto";
-    variantsIndicators.style.marginLeft = "8px";
-    variantsIndicators.setAttribute(UI_ATTR, "1");
-    safeInsertBefore(tickerBarEl, variantsIndicators, bodyEl);
+    // Indicadores de puntos eliminados en favor de vista expandida
     tickerBarEl.appendChild(bodyEl);
 
     bottomEl.appendChild(metaEl);
@@ -1747,26 +1754,7 @@ try {
   }
 
   function startLoop(startIndex) {
-    clearLoop();
-
-    if (!generatedComments.length) return;
-
-    loopIndex = typeof startIndex === "number" ? startIndex : generatedComments.length - 1;
-
-    function next() {
-      if (!currentTrack || !generatedComments.length || loading || variantsOpen) return;
-
-      loopIndex = (loopIndex + 1) % generatedComments.length;
-      swapText(generatedComments[loopIndex]);
-      lastCommentary = commentaryCopyText(generatedComments);
-      setStatus("Listo · " + (loopIndex + 1) + "/" + generatedComments.length);
-
-      const delay = estimateReadTimeMs(generatedComments[loopIndex]);
-      loopTimer = setTimeout(next, delay);
-    }
-
-    const initialDelay = estimateReadTimeMs(generatedComments[loopIndex]);
-    loopTimer = setTimeout(next, initialDelay);
+    // Bucle deshabilitado: usamos autoscroll continuo en una sola línea
   }
 
 
@@ -2042,7 +2030,7 @@ try {
   }
 
   // Variants modal UI
-  function buildVariantsModal() {
+    function buildVariantsModal() {
     if (variantsModal) return;
     variantsModal = document.createElement("div");
     variantsModal.style.position = "fixed";
@@ -2074,25 +2062,9 @@ try {
     header.style.marginBottom = "12px";
 
     const h = document.createElement("div");
-    h.textContent = "Variantes de comentario";
+    h.textContent = "Historial de comentarios (Expandido)";
     h.style.fontWeight = "800";
     h.style.fontSize = "18px";
-
-    const controls = document.createElement("div");
-    controls.style.display = "flex";
-    controls.style.gap = "8px";
-
-    const prevBtn = document.createElement("button");
-    prevBtn.type = "button";
-    prevBtn.textContent = "◀";
-    prevBtn.title = "Anterior";
-    prevBtn.style.cursor = "pointer";
-
-    const nextBtn = document.createElement("button");
-    nextBtn.type = "button";
-    nextBtn.textContent = "▶";
-    nextBtn.title = "Siguiente";
-    nextBtn.style.cursor = "pointer";
 
     const close = document.createElement("button");
     close.type = "button";
@@ -2105,34 +2077,22 @@ try {
     close.style.cursor = "pointer";
     close.setAttribute(UI_ATTR, "1");
 
-    controls.appendChild(prevBtn);
-    controls.appendChild(nextBtn);
-    controls.appendChild(close);
-
     header.appendChild(h);
-    header.appendChild(controls);
+    header.appendChild(close);
 
     const list = document.createElement("div");
     list.style.display = "flex";
     list.style.flexDirection = "column";
     list.style.gap = "12px";
 
+    // Explicitly add 3 blocks for the expanded view
     for (let i = 0; i < 3; i++) {
       const item = document.createElement("div");
       item.style.padding = "12px";
-      item.style.background = "linear-gradient(180deg, rgba(255,255,255,.02), rgba(255,255,255,.01))";
+      item.style.background = "rgba(255,255,255,.02)";
       item.style.border = "1px solid rgba(255,255,255,.04)";
       item.style.borderRadius = "10px";
-      item.style.minHeight = "64px";
-      item.style.whiteSpace = "normal";
-      item.style.fontSize = "15px";
-      item.setAttribute("data-variant-index", String(i));
-
-      const meta = document.createElement("div");
-      meta.style.fontSize = "12px";
-      meta.style.opacity = ".86";
-      meta.style.marginBottom = "6px";
-      meta.textContent = "Comentario " + (i + 1) + "/3";
+      item.setAttribute("data-expanded-comment", String(i));
 
       const txt = document.createElement("div");
       txt.style.whiteSpace = "normal";
@@ -2140,25 +2100,7 @@ try {
       txt.style.color = "#e6eef8";
       txt.textContent = "";
 
-      const actions = document.createElement("div");
-      actions.style.marginTop = "8px";
-      actions.style.display = "flex";
-      actions.style.gap = "8px";
-
-      const copy = document.createElement("button");
-      copy.type = "button";
-      copy.textContent = "Copiar";
-      copy.style.cursor = "pointer";
-
-      copy.addEventListener("click", function () {
-        try { navigator.clipboard.writeText(txt.textContent || ""); setStatus("Copiado"); } catch (_e) {}
-      });
-
-      actions.appendChild(copy);
-
-      item.appendChild(meta);
       item.appendChild(txt);
-      item.appendChild(actions);
       list.appendChild(item);
     }
 
@@ -2167,10 +2109,7 @@ try {
     variantsModal.appendChild(box);
     document.body.appendChild(variantsModal);
 
-    // events
     close.addEventListener("click", function () { closeVariantsModal(); });
-    prevBtn.addEventListener("click", function () { prevVariant(); });
-    nextBtn.addEventListener("click", function () { nextVariant(); });
     variantsModal.addEventListener("click", function (ev) {
       if (ev.target === variantsModal) closeVariantsModal();
     });
@@ -2181,78 +2120,31 @@ try {
     variantsOpen = true;
     try { cancelCommentTicker(true); } catch (_e) {}
     try { clearLoop(); } catch (_e) {}
-    // populate
-    const items = variantsModal.querySelectorAll("[data-variant-index]");
+
+    // Populate the 3 blocks
+    const items = variantsModal.querySelectorAll("[data-expanded-comment]");
     for (let i = 0; i < items.length; i++) {
-      const el = items[i];
-      const txt = el.querySelector("div:nth-child(2)");
-      const v = generatedComments[i] || "(no disponible aún)";
-      if (txt) txt.textContent = v;
+      const txt = items[i].querySelector("div");
+      txt.textContent = generatedComments[i] || "(Aún no generado)";
     }
-    updateVariantIndicators();
+
     variantsModal.style.display = "block";
   }
 
   function closeVariantsModal() {
     variantsOpen = false;
     if (variantsModal) variantsModal.style.display = "none";
-    // resume ticker for current comment
     try { startCommentTickerSoon(commentBoxToken); } catch (_e) {}
-    // restart loop if we have comments
-    try { if (generatedComments && generatedComments.length) startLoop(); } catch (_e) {}
   }
 
-  function createVariantDot(idx) {
-    const d = document.createElement("div");
-    d.setAttribute("data-variant-dot", String(idx));
-    d.style.width = "10px";
-    d.style.height = "10px";
-    d.style.borderRadius = "999px";
-    d.style.background = "rgba(255,255,255,.18)";
-    d.style.cursor = "pointer";
-    d.style.display = "inline-block";
-    d.style.boxShadow = "0 1px 2px rgba(0,0,0,.4)";
-    return d;
-  }
 
-  function updateVariantIndicators() {
-    if (!variantsIndicators) return;
-    variantsIndicators.innerHTML = "";
-    for (let i = 0; i < 3; i++) {
-      const dot = createVariantDot(i);
-      if (generatedComments[i]) {
-        dot.style.opacity = "1";
-        dot.title = "Ver comentario " + (i + 1);
-      } else {
-        dot.style.opacity = "0.36";
-        dot.title = "Comentario " + (i + 1) + " (no disponible aún)";
-      }
-      if (i === variantsIndex) {
-        dot.style.background = "rgba(96,165,250,.98)";
-        dot.style.transform = "scale(1.18)";
-      }
-      variantsIndicators.appendChild(dot);
-    }
-  }
+  function createVariantDot(idx) {}
 
-  async function showVariant(idx) {
-    if (!generatedComments || !generatedComments.length) return;
-    const i = Math.max(0, Math.min(2, idx));
-    variantsIndex = i;
-    const text = generatedComments[i] || "(no disponible aún)";
-    // paint into comment box and await paint
-    commentBoxPendingToken = ++commentBoxToken;
-    commentBoxPendingText = text;
-    commentBoxReady = true;
-    flushCommentBoxText(commentBoxPendingToken);
-    if (commentBoxPaintPromise) await commentBoxPaintPromise;
-    lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
-    setStatus("Listo · " + (i + 1) + "/" + generatedComments.length);
-    updateVariantIndicators();
-  }
+  function updateVariantIndicators() {}
 
-  function prevVariant() { showVariant((variantsIndex + 3 - 1) % 3); }
-  function nextVariant() { showVariant((variantsIndex + 1) % 3); }
+  async function showVariant(idx) {}
+  function prevVariant() {}
+  function nextVariant() {}
 
   function finishCommentBoxStreamText(text, token) {
     if (!token) token = commentBoxToken;
@@ -2308,7 +2200,7 @@ try {
 
           // Si la transición aún está terminando, el texto queda preparado
           // y aparece en cuanto la caja termina el fundido.
-          queueCommentBoxStreamText(streamedText || PENDING_TEXT, visualToken);
+          queueCommentBoxStreamText(getCombinedCommentaryText(index - 1, streamedText), visualToken);
 
           lastCommentary = commentaryCopyText(
             generatedComments.concat([streamedText]).filter(Boolean)
@@ -2428,8 +2320,9 @@ try {
 
       if (seq !== requestSeq) return;
 
-      await finishCommentBoxStreamText(one.text, one.visualToken);
+      await finishCommentBoxStreamText(getCombinedCommentaryText(0, one.text), one.visualToken);
       generatedComments[0] = one.text;
+      setText(getCombinedCommentaryText(-1, ""));
 
       lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
       setStatus("Listo · 1/3");
@@ -2449,6 +2342,7 @@ try {
       if (seq !== requestSeq) return;
 
       generatedComments[1] = clean((twoResult && twoResult.commentary) || "");
+      setText(getCombinedCommentaryText(-1, ""));
       lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
       setStatus(generatedComments[1] ? "Listo · 2/3" : "Listo · 1/3");
       updateButtons();
@@ -2461,6 +2355,7 @@ try {
       if (seq !== requestSeq) return;
 
       generatedComments[2] = clean((threeResult && threeResult.commentary) || "");
+      setText(getCombinedCommentaryText(-1, ""));
       lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
       setStatus("Listo · " + generatedComments.filter(Boolean).length + "/3");
       updateButtons();
