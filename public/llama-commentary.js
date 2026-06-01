@@ -476,6 +476,7 @@ try {
 
     applyProfessionalButtonLook(refreshBtn, mobile);
     applyProfessionalButtonLook(copyBtn, mobile);
+    applyProfessionalButtonLook(variantsBtn, mobile);
     applyProfessionalButtonLook(collapseBtn, mobile);
 
     if (metaEl) {
