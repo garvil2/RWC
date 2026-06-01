@@ -2521,7 +2521,6 @@ try {
       setStatus(generatedComments[1] ? "Listo · 2/3" : "Listo · 1/3");
       updateButtons();
       try { updateVariantIndicators(); } catch (_e) {}
-      startLoop(0); // Update display with new comment
 
       setStatus("Preparando 3/3");
       const threeResult = await fetchOneCommentary(track, 3, controller ? controller.signal : null)
@@ -2534,7 +2533,6 @@ try {
       setStatus("Listo · " + generatedComments.filter(Boolean).length + "/3");
       updateButtons();
       try { updateVariantIndicators(); } catch (_e) {}
-      startLoop(0); // Update display with new comment
 
       activeController = null;
     } catch (err) {
