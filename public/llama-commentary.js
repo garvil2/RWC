@@ -88,6 +88,14 @@ try {
     localStorage.setItem("llamaCommentaryCollapsed", "0");
   } catch (_e) {}
 
+  let commentarySpeed = 1;
+  try {
+    const savedSpeed = localStorage.getItem("llamaCommentarySpeed");
+    if (savedSpeed) {
+      commentarySpeed = parseFloat(savedSpeed) || 1;
+    }
+  } catch (_e) {}
+
   function clean(v) {
     return String(v || "").replace(/\s+/g, " ").trim();
   }
@@ -468,6 +476,7 @@ try {
 
     applyProfessionalButtonLook(refreshBtn, mobile);
     applyProfessionalButtonLook(copyBtn, mobile);
+    applyProfessionalButtonLook(variantsBtn, mobile);
     applyProfessionalButtonLook(collapseBtn, mobile);
 
     if (metaEl) {
@@ -611,7 +620,42 @@ try {
     copyBtn = createButton("⧉", "Copiar comentarios");
     collapseBtn = createButton(collapsed ? "+" : "−", "Mostrar/ocultar contenido");
 
+    const speedSelect = document.createElement("select");
+    speedSelect.setAttribute(UI_ATTR, "1");
+    speedSelect.style.background = "linear-gradient(180deg, rgba(255,255,255,.18), rgba(255,255,255,.08))";
+    speedSelect.style.color = "rgba(255,255,255,.96)";
+    speedSelect.style.border = "1px solid rgba(255,255,255,.18)";
+    speedSelect.style.borderRadius = "999px";
+    speedSelect.style.padding = "4px 8px";
+    speedSelect.style.fontSize = "12px";
+    speedSelect.style.fontWeight = "800";
+    speedSelect.style.cursor = "pointer";
+    speedSelect.style.boxShadow = "inset 0 1px 0 rgba(255,255,255,.14), 0 8px 18px rgba(0,0,0,.22)";
+    speedSelect.style.outline = "none";
+    speedSelect.title = "Velocidad de autoscroll";
+
+    const speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
+    speeds.forEach(speed => {
+      const option = document.createElement("option");
+      option.value = speed;
+      option.textContent = speed + "x";
+      option.style.background = "#0f172a";
+      option.style.color = "#f8fafc";
+      if (speed === commentarySpeed) {
+        option.selected = true;
+      }
+      speedSelect.appendChild(option);
+    });
+
+    on(speedSelect, "change", function(e) {
+      commentarySpeed = parseFloat(e.target.value) || 1;
+      try {
+        localStorage.setItem("llamaCommentarySpeed", commentarySpeed.toString());
+      } catch (_e) {}
+    });
+
     right.appendChild(statusEl);
+    right.appendChild(speedSelect);
     right.appendChild(refreshBtn);
     right.appendChild(copyBtn);
     variantsBtn = createButton("⋯", "Ver variantes");
@@ -1713,10 +1757,11 @@ try {
       const textWidth = (text || "").length * 10;
       const maxScroll = Math.max(0, textWidth - clientWidth);
       if (maxScroll > COMMENT_TICKER_MIN_OVERFLOW_PX) {
-        const duration = Math.max(
+        let duration = Math.max(
           COMMENT_TICKER_MIN_MS,
           Math.min(COMMENT_TICKER_MAX_MS, Math.round(maxScroll * COMMENT_TICKER_MS_PER_PX))
         );
+        duration = duration / commentarySpeed;
         scrollDuration = COMMENT_TICKER_START_DELAY_MS + duration + COMMENT_TICKER_RESTART_PAUSE_MS + 2500;
       }
     }
@@ -1816,10 +1861,11 @@ try {
         return;
       }
 
-      const duration = Math.max(
+      let duration = Math.max(
         COMMENT_TICKER_MIN_MS,
         Math.min(COMMENT_TICKER_MAX_MS, Math.round(maxScroll * COMMENT_TICKER_MS_PER_PX))
       );
+      duration = duration / commentarySpeed;
 
       const start = performance.now();
 
@@ -1877,6 +1923,7 @@ try {
       requestAnimationFrame(function () {
         if (variantsOpen) return; // do not start ticker when modal open
         if (token && typeof commentBoxToken !== "undefined" && token !== commentBoxToken) return;
+        if (commentTickerRaf || commentTickerTimer) return; // do not reset if already running
         startCommentTicker();
       });
     });
