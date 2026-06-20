@@ -20,9 +20,6 @@ try {
   // LOROPI: autoscroll horizontal tipo rótulo de noticias.
   const COMMENT_TICKER_START_DELAY_MS = 250;
   const COMMENT_TICKER_RESTART_PAUSE_MS = 650;
-  const COMMENT_TICKER_MIN_MS = 13000;
-  const COMMENT_TICKER_MAX_MS = 56000;
-  const COMMENT_TICKER_MS_PER_PX = 24;
   const COMMENT_TICKER_MIN_OVERFLOW_PX = 10;
 
   // Tiempo de lectura contado desde que el comentario empieza a aparecer,
@@ -56,6 +53,8 @@ try {
   let copyBtn = null;
   let collapseBtn = null;
   let variantsBtn = null;
+  let speedMinusBtn = null;
+  let speedPlusBtn = null;
   let variantsModal = null;
   let variantsOpen = false;
   let variantsIndex = 0;
@@ -87,6 +86,31 @@ try {
     localStorage.removeItem("llamaCommentaryCollapsed");
     localStorage.setItem("llamaCommentaryCollapsed", "0");
   } catch (_e) {}
+
+  let userSpeedPxS = 40;
+  try {
+    const s = localStorage.getItem("loropi_ticker_speed");
+    if (s) {
+      const v = parseInt(s, 10);
+      if (!isNaN(v) && v >= 20 && v <= 120) {
+        userSpeedPxS = v;
+      }
+    }
+  } catch (_e) {}
+
+  function saveSpeed(v) {
+    userSpeedPxS = Math.max(20, Math.min(120, v));
+    try {
+      localStorage.setItem("loropi_ticker_speed", String(userSpeedPxS));
+    } catch (_e) {}
+    // trigger immediate speed change if ticker is running
+    if (commentTickerTimer || commentTickerRaf) {
+      startCommentTickerSoon();
+    }
+    // Si queremos que el cambio de velocidad afecte al tiempo de permanencia actual:
+    try { clearLoop(); } catch (_e) {}
+    try { if (generatedComments && generatedComments.length) startLoop(loopIndex); } catch (_e) {}
+  }
 
   function clean(v) {
     return String(v || "").replace(/\s+/g, " ").trim();
@@ -176,6 +200,7 @@ try {
     if (loopTimer) clearTimeout(loopTimer);
     loopTimer = null;
     loopIndex = 0;
+    try { cancelCommentTicker(true); } catch (_e) {}
   }
 
   function clearActiveRequest() {
@@ -613,8 +638,14 @@ try {
 
     right.appendChild(statusEl);
     right.appendChild(refreshBtn);
+    speedMinusBtn = createButton("S−", "Reducir velocidad");
+    speedPlusBtn = createButton("S+", "Aumentar velocidad");
+
     right.appendChild(copyBtn);
-    variantsBtn = createButton("⋯", "Ver variantes");
+    right.appendChild(speedMinusBtn);
+    right.appendChild(speedPlusBtn);
+
+    variantsBtn = createButton("▾", "Ver comentarios");
     variantsBtn.style.width = "36px";
     variantsBtn.style.height = "36px";
     variantsBtn.style.minWidth = "36px";
@@ -734,6 +765,14 @@ try {
 
     bindPress(variantsBtn, function () {
       openVariantsModal();
+    });
+
+    bindPress(speedMinusBtn, function () {
+      saveSpeed(userSpeedPxS - 10);
+    });
+
+    bindPress(speedPlusBtn, function () {
+      saveSpeed(userSpeedPxS + 10);
     });
 
     // clicking indicator dots (delegated)
@@ -1707,30 +1746,53 @@ try {
     const words = String(text || "").trim().split(/\s+/).filter(Boolean).length;
     if (!words) return COMMENT_MIN_AFTER_FINISH_MS;
 
-    let scrollDuration = 0;
+    // We must precisely match the real ticker logic so the next comment is triggered
+    // right after the previous one finishes scrolling.
     if (bodyEl) {
       const clientWidth = bodyEl.clientWidth || window.innerWidth - 60;
-      const textWidth = (text || "").length * 10;
-      const maxScroll = Math.max(0, textWidth - clientWidth);
+
+      // Calculate exact text width by using a temporary hidden span with the same styles
+      let exactScrollWidth = 0;
+      try {
+        const temp = document.createElement("span");
+        temp.style.visibility = "hidden";
+        temp.style.position = "absolute";
+        temp.style.whiteSpace = "nowrap";
+        temp.style.fontFamily = window.getComputedStyle(bodyEl).fontFamily;
+        temp.style.fontSize = window.getComputedStyle(bodyEl).fontSize;
+        temp.style.fontWeight = window.getComputedStyle(bodyEl).fontWeight;
+        temp.style.letterSpacing = window.getComputedStyle(bodyEl).letterSpacing;
+        temp.textContent = text;
+        document.body.appendChild(temp);
+        // El padding de bodyEl afecta al maxScroll
+        const style = window.getComputedStyle(bodyEl);
+        const paddingLeft = parseFloat(style.paddingLeft) || 0;
+        const paddingRight = parseFloat(style.paddingRight) || 0;
+        exactScrollWidth = temp.offsetWidth + paddingLeft + paddingRight;
+        document.body.removeChild(temp);
+      } catch (_e) {
+        // Fallback
+        exactScrollWidth = (text || "").length * 10;
+      }
+
+      const maxScroll = Math.max(0, exactScrollWidth - clientWidth);
+
       if (maxScroll > COMMENT_TICKER_MIN_OVERFLOW_PX) {
-        const duration = Math.max(
-          COMMENT_TICKER_MIN_MS,
-          Math.min(COMMENT_TICKER_MAX_MS, Math.round(maxScroll * COMMENT_TICKER_MS_PER_PX))
-        );
-        scrollDuration = COMMENT_TICKER_START_DELAY_MS + duration + COMMENT_TICKER_RESTART_PAUSE_MS + 2500;
+        const duration = Math.round(maxScroll * 1000 / userSpeedPxS);
+        // El tiempo es: delay inicial (250) + duracion animacion + tiempo de desvanecimiento (80 de swapText) + margen
+        return COMMENT_TICKER_START_DELAY_MS + duration + COMMENT_TICKER_RESTART_PAUSE_MS + 250;
       }
     }
 
+    // Fallback if no scroll happens
     const wordsPerMinute = 180;
     const msPerWord = 60000 / wordsPerMinute;
     const estimated = Math.round(words * msPerWord);
 
-    const baseTime = Math.max(
+    return Math.max(
       COMMENT_MIN_AFTER_FINISH_MS,
       Math.min(COMMENT_MAX_AFTER_FINISH_MS, estimated)
     );
-
-    return Math.max(baseTime, scrollDuration);
   }
 
   function delayBeforeNextComment(commentInfo) {
@@ -1757,6 +1819,14 @@ try {
       if (!currentTrack || !generatedComments.length || loading || variantsOpen) return;
 
       loopIndex = (loopIndex + 1) % generatedComments.length;
+      if (!generatedComments[loopIndex]) {
+         // Si el siguiente comentario está vacío, avanza de nuevo
+         const initialIndex = loopIndex;
+         while(!generatedComments[loopIndex]) {
+             loopIndex = (loopIndex + 1) % generatedComments.length;
+             if (loopIndex === initialIndex) break; // evitar loop infinito si todos vacios
+         }
+      }
       swapText(generatedComments[loopIndex]);
       lastCommentary = commentaryCopyText(generatedComments);
       setStatus("Listo · " + (loopIndex + 1) + "/" + generatedComments.length);
@@ -1816,10 +1886,7 @@ try {
         return;
       }
 
-      const duration = Math.max(
-        COMMENT_TICKER_MIN_MS,
-        Math.min(COMMENT_TICKER_MAX_MS, Math.round(maxScroll * COMMENT_TICKER_MS_PER_PX))
-      );
+      const duration = Math.round(maxScroll * 1000 / userSpeedPxS);
 
       const start = performance.now();
 
@@ -2119,6 +2186,7 @@ try {
 
     for (let i = 0; i < 3; i++) {
       const item = document.createElement("div");
+      item.style.display = "block"; // Asegurar que sea visible
       item.style.padding = "12px";
       item.style.background = "linear-gradient(180deg, rgba(255,255,255,.02), rgba(255,255,255,.01))";
       item.style.border = "1px solid rgba(255,255,255,.04)";
@@ -2310,9 +2378,9 @@ try {
           // y aparece en cuanto la caja termina el fundido.
           queueCommentBoxStreamText(streamedText || PENDING_TEXT, visualToken);
 
-          lastCommentary = commentaryCopyText(
-            generatedComments.concat([streamedText]).filter(Boolean)
-          );
+          if (variantsOpen) {
+            refreshVariantsModal(index - 1, streamedText);
+          }
 
           updateButtons();
         },
