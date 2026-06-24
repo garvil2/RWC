@@ -913,6 +913,8 @@ app.use(["/api/llama/commentary", "/api/llama/commentary/stream"], async functio
     const text = fallbackText(msg);
     const idx = Number(payload && payload.comment_index ? payload.comment_index : 1) || 1;
 
+    console.warn(`[Llama Bridge] Fallback triggered for idx ${idx}: ${msg}`);
+
     const base = Object.assign({
       ok: false,
       pending: true,
@@ -1073,6 +1075,8 @@ app.use(["/api/llama/commentary", "/api/llama/commentary/stream"], async functio
   try {
     const payload = await readPayload();
     const upstreamUrl = "http://127.0.0.1:8099" + (req.originalUrl || req.url || "/api/llama/commentary");
+
+    console.log(`[Llama Bridge] Forwarding request to ${upstreamUrl} (isStream: ${isStream})`);
 
     const upstream = await fetchWithTimeout(upstreamUrl, {
       method: "POST",

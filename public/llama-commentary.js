@@ -28,8 +28,8 @@ try {
   // Tiempo de lectura contado desde que el comentario empieza a aparecer,
   // no desde que termina de escribirse.
   const COMMENT_VISIBLE_FROM_FIRST_CHUNK_MS = 22000;
-  const COMMENT_MIN_AFTER_FINISH_MS = 2800;
-  const COMMENT_MAX_AFTER_FINISH_MS = 9500;
+  const COMMENT_MIN_AFTER_FINISH_MS = 5000;
+  const COMMENT_MAX_AFTER_FINISH_MS = 14000;
   const EMPTY_GRACE_POLLS = 4;
 
   const PENDING_TEXT = "Analizando la pista…";
@@ -1057,7 +1057,7 @@ try {
     loropiSetImportant(tickerBarEl, "backdrop-filter", "blur(18px) saturate(1.18)");
     loropiSetImportant(tickerBarEl, "-webkit-backdrop-filter", "blur(18px) saturate(1.18)");
     loropiSetImportant(tickerBarEl, "overflow", "hidden");
-    loropiSetImportant(tickerBarEl, "pointer-events", "none");
+    loropiSetImportant(tickerBarEl, "pointer-events", "auto");
     loropiSetImportant(tickerBarEl, "transform", "none");
 
     if (tickerLabelEl) {
@@ -1204,7 +1204,7 @@ try {
       loropiHardSetImportant(tickerBarEl, "display", "flex");
       loropiHardSetImportant(tickerBarEl, "visibility", "visible");
       loropiHardSetImportant(tickerBarEl, "opacity", "1");
-      loropiHardSetImportant(tickerBarEl, "pointer-events", "none");
+      loropiHardSetImportant(tickerBarEl, "pointer-events", "auto");
       loropiHardSetImportant(tickerBarEl, "position", "fixed");
       loropiHardSetImportant(tickerBarEl, "top", "auto");
       loropiHardSetImportant(tickerBarEl, "z-index", "60");
@@ -1438,27 +1438,60 @@ try {
   }
 
   async function fetchOneCommentary(track, index, signal) {
-    const res = await fetch("/api/llama/commentary", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: track.title || "",
-        artist: track.artist || "",
-        album: track.album || "",
-        single_comment: true,
-        comment_index: index
-      }),
-      signal: signal || undefined
-    });
-
-    const text = await res.text();
+    console.log(`[Llama Frontend] Fetching one commentary (index ${index}) for:`, track.title);
     try {
-      return JSON.parse(text || "{}");
-    } catch (_e) {
+      const res = await fetch("/api/llama/commentary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: track.title || "",
+          artist: track.artist || "",
+          album: track.album || "",
+          single_comment: true,
+          comment_index: index
+        }),
+        signal: signal || undefined
+      });
+
+      if (!res.ok) {
+        console.error(`[Llama Frontend] HTTP Error ${res.status} fetching commentary index ${index}`);
+        return {
+          ok: false,
+          pending: false,
+          commentary: index === 1 ? "Comentario IA no disponible temporalmente. Inténtalo más tarde." : "",
+          message: `Error HTTP ${res.status}`,
+          comment_index: index,
+          total_comments: 3
+        };
+      }
+
+      const text = await res.text();
+      try {
+        const data = JSON.parse(text || "{}");
+        if (data && data.timing) {
+           console.log(`[Llama Frontend] Commentary ${index} received in ${data.timing.total_ms}ms`);
+        }
+        return data;
+      } catch (_e) {
+        console.error("[Llama Frontend] Invalid JSON response from server:", _e);
+        return {
+          ok: false,
+          pending: false,
+          commentary: index === 1 ? "Error al procesar el comentario IA." : "",
+          message: "Respuesta no válida del servidor.",
+          comment_index: index,
+          total_comments: 3
+        };
+      }
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        console.error("[Llama Frontend] Network or Fetch error:", err);
+      }
       return {
         ok: false,
-        pending: true,
-        message: "Respuesta no válida del servidor.",
+        pending: false,
+        commentary: index === 1 ? "Error de red al obtener comentario IA." : "",
+        message: err.message || "Error de red",
         comment_index: index,
         total_comments: 3
       };
@@ -1466,23 +1499,38 @@ try {
   }
 
   async function fetchOneCommentaryStream(track, index, handlers, signal) {
-    const res = await fetch("/api/llama/commentary/stream", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream"
-      },
-      body: JSON.stringify({
-        title: track.title || "",
-        artist: track.artist || "",
-        album: track.album || "",
-        single_comment: true,
-        comment_index: index
-      }),
-      signal: signal || undefined
-    });
+    console.log(`[Llama Frontend Stream] Fetching stream (index ${index}) for:`, track.title);
+    let res;
+    try {
+      res = await fetch("/api/llama/commentary/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "text/event-stream"
+        },
+        body: JSON.stringify({
+          title: track.title || "",
+          artist: track.artist || "",
+          album: track.album || "",
+          single_comment: true,
+          comment_index: index
+        }),
+        signal: signal || undefined
+      });
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        console.error("[Llama Frontend Stream] Network or Fetch error:", err);
+      }
+      throw err;
+    }
 
-    if (!res.ok || !res.body || !res.body.getReader) {
+    if (!res.ok) {
+      console.error(`[Llama Frontend Stream] HTTP Error ${res.status} fetching stream index ${index}`);
+      throw new Error(`http_error_${res.status}`);
+    }
+
+    if (!res.body || !res.body.getReader) {
+      console.error("[Llama Frontend Stream] Stream body or getReader not available.");
       throw new Error("stream_not_available");
     }
 
@@ -1721,7 +1769,7 @@ try {
       }
     }
 
-    const wordsPerMinute = 180;
+    const wordsPerMinute = 120;
     const msPerWord = 60000 / wordsPerMinute;
     const estimated = Math.round(words * msPerWord);
 
@@ -1756,10 +1804,22 @@ try {
     function next() {
       if (!currentTrack || !generatedComments.length || loading || variantsOpen) return;
 
-      loopIndex = (loopIndex + 1) % generatedComments.length;
-      swapText(generatedComments[loopIndex]);
-      lastCommentary = commentaryCopyText(generatedComments);
-      setStatus("Listo · " + (loopIndex + 1) + "/" + generatedComments.length);
+      const validComments = generatedComments.filter(Boolean);
+      if (validComments.length === 0) return;
+
+      let nextIndex = (loopIndex + 1) % generatedComments.length;
+      while (!generatedComments[nextIndex] && validComments.length > 0) {
+        nextIndex = (nextIndex + 1) % generatedComments.length;
+      }
+
+      if (nextIndex !== loopIndex && validComments.length > 1) {
+        loopIndex = nextIndex;
+        swapText(generatedComments[loopIndex]);
+        lastCommentary = commentaryCopyText(validComments);
+        setStatus("Listo · " + (validComments.indexOf(generatedComments[loopIndex]) + 1) + "/" + validComments.length);
+      } else {
+        loopIndex = nextIndex;
+      }
 
       const delay = estimateReadTimeMs(generatedComments[loopIndex]);
       loopTimer = setTimeout(next, delay);
@@ -1810,48 +1870,10 @@ try {
 
       if (token !== commentTickerToken || !bodyEl || collapsed) return;
 
-      const maxScroll = commentTickerMaxScroll();
-      if (maxScroll <= COMMENT_TICKER_MIN_OVERFLOW_PX) {
-        try { bodyEl.scrollLeft = 0; } catch (_e) {}
-        return;
-      }
-
-      const duration = Math.max(
-        COMMENT_TICKER_MIN_MS,
-        Math.min(COMMENT_TICKER_MAX_MS, Math.round(maxScroll * COMMENT_TICKER_MS_PER_PX))
-      );
-
-      const start = performance.now();
-
-      function tick(now) {
-        if (token !== commentTickerToken || !bodyEl || collapsed) {
-          commentTickerRaf = 0;
-          return;
-        }
-
-        const t = Math.max(0, Math.min(1, (now - start) / duration));
-
-        try {
-          bodyEl.scrollLeft = Math.round(maxScroll * t);
-        } catch (_e) {}
-
-        if (t < 1) {
-          commentTickerRaf = requestAnimationFrame(tick);
-        } else {
-          commentTickerRaf = 0;
-          commentTickerTimer = setTimeout(function () {
-            commentTickerTimer = null;
-
-            if (token !== commentTickerToken || !bodyEl || collapsed) return;
-
-            try { bodyEl.scrollLeft = 0; } catch (_e) {}
-            scheduleCommentTickerPass(token, COMMENT_TICKER_START_DELAY_MS);
-          }, COMMENT_TICKER_RESTART_PAUSE_MS);
-        }
-      }
-
+      // Autoscroll is disabled because text now wraps and we show it full height or with vertical scroll.
       try { bodyEl.scrollLeft = 0; } catch (_e) {}
-      commentTickerRaf = requestAnimationFrame(tick);
+      return;
+
     }, delay);
   }
 
@@ -2406,7 +2428,7 @@ try {
 
     loading = true;
     pendingTrack = null;
-    generatedComments = [];
+    generatedComments = [null, null, null];
     lastCommentary = "";
 
     const seq = ++requestSeq;
@@ -2431,6 +2453,9 @@ try {
       await finishCommentBoxStreamText(one.text, one.visualToken);
       generatedComments[0] = one.text;
 
+      // Limit array strictly to length 3.
+      generatedComments.length = Math.min(generatedComments.length, 3);
+
       lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
       setStatus("Listo · 1/3");
       loading = false;
@@ -2449,6 +2474,7 @@ try {
       if (seq !== requestSeq) return;
 
       generatedComments[1] = clean((twoResult && twoResult.commentary) || "");
+      generatedComments.length = Math.min(generatedComments.length, 3);
       lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
       setStatus(generatedComments[1] ? "Listo · 2/3" : "Listo · 1/3");
       updateButtons();
@@ -2461,6 +2487,7 @@ try {
       if (seq !== requestSeq) return;
 
       generatedComments[2] = clean((threeResult && threeResult.commentary) || "");
+      generatedComments.length = Math.min(generatedComments.length, 3);
       lastCommentary = commentaryCopyText(generatedComments.filter(Boolean));
       setStatus("Listo · " + generatedComments.filter(Boolean).length + "/3");
       updateButtons();
@@ -2683,7 +2710,7 @@ try {
         backdrop-filter: blur(16px) saturate(1.16) !important;
         -webkit-backdrop-filter: blur(16px) saturate(1.16) !important;
         overflow: hidden !important;
-        pointer-events: none !important;
+        pointer-events: auto !important;
         transform: none !important;
       }
 
@@ -2711,11 +2738,11 @@ try {
         flex: 1 1 auto !important;
         min-width: 0 !important;
         width: auto !important;
-        height: 44px !important;
+        height: auto !important;
         min-height: 44px !important;
-        max-height: 44px !important;
-        line-height: 44px !important;
-        padding: 0 20px !important;
+        max-height: 250px !important;
+        line-height: 1.5 !important;
+        padding: 8px 20px !important;
         box-sizing: border-box !important;
         border-radius: 14px !important;
         background: linear-gradient(90deg, rgba(255,255,255,.075), rgba(255,255,255,.026)) !important;
@@ -2727,14 +2754,12 @@ try {
         font-weight: 850 !important;
         letter-spacing: .005em !important;
         text-shadow: 0 2px 5px rgba(0,0,0,.78) !important;
-        white-space: nowrap !important;
+        white-space: normal !important;
         overflow-x: hidden !important;
-        overflow-y: hidden !important;
+        overflow-y: auto !important;
         text-overflow: clip !important;
         scrollbar-width: none !important;
         -ms-overflow-style: none !important;
-        -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%) !important;
-        mask-image: linear-gradient(90deg, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%) !important;
       }
 
       #llama-commentary-ticker-bar .loropi-global-ticker-text::-webkit-scrollbar {
@@ -2762,16 +2787,14 @@ try {
         }
 
         #llama-commentary-ticker-bar .loropi-global-ticker-text {
-          height: 40px !important;
+          height: auto !important;
           min-height: 40px !important;
-          max-height: 40px !important;
-          line-height: 40px !important;
-          padding: 0 14px !important;
+          max-height: 180px !important;
+          line-height: 1.5 !important;
+          padding: 8px 14px !important;
           border-radius: 12px !important;
           font-size: 16px !important;
           font-weight: 820 !important;
-          -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%) !important;
-          mask-image: linear-gradient(90deg, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%) !important;
         }
       }
     `;

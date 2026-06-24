@@ -1329,6 +1329,9 @@ async function generateOneCommentaryForTrack(track, index) {
 
   commentary = finalizeCommentary(commentary, track, index, facts);
 
+  const durationMs = Date.now() - t0;
+  console.log(`[Llama Proxy] Generated fast commentary (index ${index}) in ${durationMs}ms`);
+
   const result = {
     ok: true,
     pending: false,
@@ -1541,6 +1544,8 @@ async function createServerHandler(req, res) {
   const commentIndex = clampCommentIndex(
     body.comment_index !== undefined ? body.comment_index : body.index
   );
+
+  console.log(`[Llama Proxy] Received request: ${req.url} | Track: "${track.title}" by "${track.artist}" | index: ${commentIndex}`);
 
   try {
     if (req.url === "/api/llama/commentary") {
